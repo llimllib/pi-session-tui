@@ -35,3 +35,26 @@ stats: build
 
 clean:
 	rm -f $(BIN)
+
+# Downloads the embedding model and the sqlite-lembed extension.
+# Both are gitignored binaries, ~27MB total.
+DATA_DIR := $(HOME)/.local/share/pi-session-search
+MODEL    := $(DATA_DIR)/all-MiniLM-L6-v2.Q8_0.gguf
+EXT      := $(DATA_DIR)/lembed0.dylib
+
+LEMBED_VERSION := 0.0.1-alpha.8
+LEMBED_URL := https://github.com/asg017/sqlite-lembed/releases/download/v$(LEMBED_VERSION)/sqlite-lembed-$(LEMBED_VERSION)-loadable-macos-aarch64.tar.gz
+MODEL_URL  := https://huggingface.co/leliuga/all-MiniLM-L6-v2-GGUF/resolve/main/all-MiniLM-L6-v2.Q8_0.gguf?download=true
+
+.PHONY: setup
+setup: $(MODEL) $(EXT)
+	@echo "semantic search ready:"
+	@ls -lh $(DATA_DIR)
+
+$(MODEL):
+	@mkdir -p $(DATA_DIR)
+	curl -fsSL -o $@ "$(MODEL_URL)"
+
+$(EXT):
+	@mkdir -p $(DATA_DIR)
+	curl -fsSL "$(LEMBED_URL)" | tar xz -C $(DATA_DIR) lembed0.dylib

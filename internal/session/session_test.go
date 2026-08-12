@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestChunk(t *testing.T) {
@@ -252,5 +253,96 @@ func TestDiscover(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Errorf("Discover found %d files, want 2 (.jsonl only)", len(got))
+	}
+}
+
+// Regression: Chunk sliced by byte offset, cutting multi-byte runes in half.
+// The resulting invalid UTF-8 crashes sqlite-lembed with an uncaught C++
+// exception, killing an entire index build. Found while indexing real sessions.
+func TestChunkNeverSplitsRunes(t *testing.T) {
+	inputs := []string{
+		strings.Repeat("日", 400),    // 3-byte runes
+		strings.Repeat("🎉", 300),    // 4-byte runes
+		strings.Repeat("─┼│", 200),  // box drawing
+		strings.Repeat("é", 500),    // 2-byte runes
+		strings.Repeat("a日🎉─", 150), // mixed widths
+	}
+	// Limits deliberately not multiples of the rune widths, so a naive byte
+	// slice would land mid-rune.
+	for _, limit := range []int{16, 17, 31, 100, 101, 480, 481, 482, 483, 512} {
+		for _, in := range inputs {
+			for i, c := range Chunk(in, limit) {
+				if !utf8.ValidString(c) {
+					t.Fatalf("limit=%d chunk %d is invalid UTF-8 (% x)",
+						limit, i, []byte(c)[max(0, len(c)-4):])
+				}
+				if len(c) > limit {
+					t.Fatalf("limit=%d chunk %d is %d bytes", limit, i, len(c))
+				}
+			}
+		}
+	}
+}
+
+// A single rune wider than the limit must be emitted whole rather than
+// corrupted, and must not loop forever.
+func TestChunkRuneWiderThanLimit(t *testing.T) {
+	got := Chunk(strings.Repeat("🎉", 5), 2) // 4-byte runes, 2-byte limit
+	if len(got) == 0 {
+		t.Fatal("no chunks produced")
+	}
+	for _, c := range got {
+		if !utf8.ValidString(c) {
+			t.Errorf("invalid UTF-8: % x", []byte(c))
+		}
+	}
+	if joined := strings.Join(got, ""); joined != strings.Repeat("🎉", 5) {
+		t.Errorf("content lost: %q", joined)
+	}
+}
+
+type fakeTokenCounter struct{ perChar float64 }
+
+func (f fakeTokenCounter) CountTokens(s string) (int, error) {
+	return int(float64(len([]rune(s))) * f.perChar), nil
+}
+
+func TestSplitToTokenLimit(t *testing.T) {
+	// Prose-like: ~0.2 tokens per char, nothing needs re-splitting.
+	sparse := fakeTokenCounter{perChar: 0.2}
+	in := []string{strings.Repeat("word ", 160)}
+	got, err := SplitToTokenLimit(sparse, in, MaxTokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Errorf("sparse text was split into %d pieces, want 1", len(got))
+	}
+
+	// Dense: 1 token per char, so an 800-char chunk is 800 tokens and must split.
+	dense := fakeTokenCounter{perChar: 1.0}
+	got, err = SplitToTokenLimit(dense, in, MaxTokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) < 2 {
+		t.Errorf("dense text was not split: %d piece(s)", len(got))
+	}
+	for i, p := range got {
+		n, _ := dense.CountTokens(p)
+		if n > MaxTokens {
+			t.Errorf("piece %d still has %d tokens (limit %d)", i, n, MaxTokens)
+		}
+	}
+}
+
+func TestSplitToTokenLimitNilCounter(t *testing.T) {
+	in := []string{"a", "b"}
+	got, err := SplitToTokenLimit(nil, in, MaxTokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Errorf("nil counter should pass input through, got %d", len(got))
 	}
 }

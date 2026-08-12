@@ -193,6 +193,34 @@ func (d *DB) upsertSession(ctx context.Context, s *session.Session, opts BuildOp
 		return 0, tx.Commit()
 	}
 
+	// Enforce the model's token limit before anything reaches the embedder.
+	// sqlite-lembed segfaults on over-length input rather than erroring, so a
+	// single dense JSON blob in a session would otherwise kill the whole index
+	// build. Character-based chunking cannot predict this: 800 chars of prose is
+	// 162 tokens, but 800 chars of dense punctuation is 802.
+	//
+	// Counting runs through tx, not the pooled *sql.DB: a query on a second
+	// connection would block on the lock this transaction holds and deadlock.
+	if tcf, ok := opts.Embedder.(interface {
+		TokenCounterFor(*sql.Tx) session.TokenCounter
+	}); ok {
+		tc := tcf.TokenCounterFor(tx)
+		var safe []session.TextBlock
+		for _, c := range chunks {
+			pieces, err := session.SplitToTokenLimit(tc, []string{c.Text}, session.MaxTokens)
+			if err != nil {
+				return 0, fmt.Errorf("token check: %w", err)
+			}
+			for _, p := range pieces {
+				safe = append(safe, session.TextBlock{MsgIdx: c.MsgIdx, Role: c.Role, Text: p})
+			}
+		}
+		chunks = safe
+	}
+	if len(chunks) == 0 {
+		return 0, tx.Commit()
+	}
+
 	insChunk, err := tx.PrepareContext(ctx,
 		`INSERT INTO chunks(session_id, msg_idx, role, body) VALUES(?,?,?,?)`)
 	if err != nil {
@@ -233,9 +261,12 @@ func (d *DB) upsertSession(ctx context.Context, s *session.Session, opts BuildOp
 	return len(ids), tx.Commit()
 }
 
-// deleteChunksTx removes a session's chunks along with their FTS rows.
-// External-content FTS5 does not cascade, so rows must be deleted explicitly
-// with their original body text.
+// deleteChunksTx removes a session's chunks along with their FTS and vector
+// rows.
+//
+// Neither chunks_fts (external-content) nor chunks_vec cascades from the chunks
+// table, so both must be maintained by hand. A stale row in either produces
+// search hits pointing at chunks that no longer exist.
 func deleteChunksTx(tx *sql.Tx, sessionID string) error {
 	rows, err := tx.Query(`SELECT id, body FROM chunks WHERE session_id = ?`, sessionID)
 	if err != nil {
@@ -258,15 +289,35 @@ func deleteChunksTx(tx *sql.Tx, sessionID string) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if len(all) == 0 {
+		return nil
+	}
+
+	// Present only when built with the semantic driver.
+	hasVec := tableExistsTx(tx, "chunks_vec")
 
 	for _, r := range all {
 		if _, err := tx.Exec(`INSERT INTO chunks_fts(chunks_fts, rowid, body) VALUES('delete', ?, ?)`,
 			r.id, r.body); err != nil {
 			return err
 		}
+		if hasVec {
+			if _, err := tx.Exec(`DELETE FROM chunks_vec WHERE rowid = ?`, r.id); err != nil {
+				return err
+			}
+		}
 	}
 	_, err = tx.Exec(`DELETE FROM chunks WHERE session_id = ?`, sessionID)
 	return err
+}
+
+func tableExistsTx(tx *sql.Tx, name string) bool {
+	var n int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
 }
 
 func (d *DB) deleteByPath(path string) error {

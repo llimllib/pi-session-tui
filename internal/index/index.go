@@ -164,14 +164,45 @@ func (d *DB) SetMeta(key, value string) error {
 	return err
 }
 
+// EnsureVectorTable creates the sqlite-vec table for embeddings.
+//
+// Separate from the base schema because vec0 is only available when the
+// semantic driver is in use. A lexical-only build must not fail to open an
+// index just because it cannot create this table.
+func (d *DB) EnsureVectorTable(dim int) error {
+	_, err := d.sql.Exec(fmt.Sprintf(
+		`CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(embedding float[%d])`, dim))
+	if err != nil {
+		return fmt.Errorf("create vector table: %w", err)
+	}
+	return nil
+}
+
+// HasVectors reports whether the index contains embeddings, so callers can tell
+// an un-embedded index from a missing model and give a useful message.
+func (d *DB) HasVectors() (bool, error) {
+	var n int
+	err := d.sql.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='chunks_vec'`).Scan(&n)
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM chunks_vec`).Scan(&n); err != nil {
+		return false, nil // table exists but is unreadable without the extension
+	}
+	return n > 0, nil
+}
+
 // Stats summarizes index contents.
 type Stats struct {
 	Sessions int
 	Chunks   int
 	Projects int
+	Vectors  int
 }
 
-// Stats reads current counts.
+// Stats reads current counts. Vectors is -1 when the vector table is not
+// readable, which distinguishes "no semantic index" from "zero chunks".
 func (d *DB) Stats() (Stats, error) {
 	var s Stats
 	err := d.sql.QueryRow(`
@@ -179,5 +210,12 @@ func (d *DB) Stats() (Stats, error) {
 		       (SELECT COUNT(*) FROM chunks),
 		       (SELECT COUNT(DISTINCT project) FROM sessions)`).
 		Scan(&s.Sessions, &s.Chunks, &s.Projects)
-	return s, err
+	if err != nil {
+		return s, err
+	}
+	s.Vectors = -1
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM chunks_vec`).Scan(&s.Vectors); err != nil {
+		s.Vectors = -1
+	}
+	return s, nil
 }

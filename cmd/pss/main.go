@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/llimllib/pi-session-search/internal/embed"
 	"github.com/llimllib/pi-session-search/internal/index"
 	"github.com/llimllib/pi-session-search/internal/search"
 	"github.com/llimllib/pi-session-search/internal/session"
@@ -35,6 +36,11 @@ func main() {
 		showRank = flag.Bool("debug", false, "show per-ranker positions and fused scores")
 		limitN   = flag.Int("limit", 0, "with --stats, parse at most N sessions")
 		verbose  = flag.Bool("v", false, "report per-file parse problems")
+		lexOnly  = flag.Bool("lexical", false, "disable semantic ranking")
+		semOnly  = flag.Bool("semantic", false, "disable lexical ranking")
+		rrfK     = flag.Float64("rrf-k", 60, "RRF damping constant: smaller favors top ranks")
+		wSem     = flag.Float64("w-semantic", 1, "weight for the semantic ranker")
+		wLex     = flag.Float64("w-lexical", 1, "weight for the lexical ranker")
 	)
 	flag.Parse()
 
@@ -46,16 +52,25 @@ func main() {
 	case *doStats:
 		err = runStats(*dir, *limitN, *verbose)
 	case *doIndex:
-		err = runIndex(ctx, *dir, *dbPath, *full)
+		err = runIndex(ctx, *dir, *dbPath, *full, *lexOnly)
 	case *query != "":
+		fusion := search.DefaultFusion()
+		fusion.K = *rrfK
+		fusion.Weights = map[string]float64{"semantic": *wSem, "lexical": *wLex}
+		if *lexOnly {
+			fusion.Weights["semantic"] = 0
+		}
+		if *semOnly {
+			fusion.Weights["lexical"] = 0
+		}
 		err = runSearch(ctx, *dbPath, search.Query{
 			Text: *query, Project: *project, Since: *since,
-		}, *limit, *showRank)
+		}, *limit, *showRank, fusion)
 	default:
 		fmt.Fprintln(os.Stderr, "usage:")
-		fmt.Fprintln(os.Stderr, "  pss --index [--full]        build or update the index")
-		fmt.Fprintln(os.Stderr, "  pss --search QUERY [-n N]   search")
-		fmt.Fprintln(os.Stderr, "  pss --stats                 corpus statistics")
+		fmt.Fprintln(os.Stderr, "  pss --index [--full] [--lexical]   build or update the index")
+		fmt.Fprintln(os.Stderr, "  pss --search QUERY [-n N] [--debug]")
+		fmt.Fprintln(os.Stderr, "  pss --stats                        corpus statistics")
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -65,37 +80,78 @@ func main() {
 	}
 }
 
-func openIndex(path string) (*index.DB, error) {
+// openIndex opens the index, attaching semantic support when available.
+//
+// Semantic search is optional by design: if the extension or model is missing,
+// the index still opens and lexical search still works. A keyword search is
+// useful, and reporting what to install beats refusing to run.
+func openIndex(path string, wantSemantic bool) (*index.DB, *embed.Embedder, error) {
 	if err := index.CheckFTS5(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return index.Open(path, index.DriverName)
+
+	if !wantSemantic {
+		db, err := index.Open(path, index.DriverName)
+		return db, nil, err
+	}
+
+	paths := embed.DefaultPaths()
+	if err := paths.Check(); err != nil {
+		fmt.Fprintf(os.Stderr, "note: %v\n      continuing with lexical search only\n\n", err)
+		db, err := index.Open(path, index.DriverName)
+		return db, nil, err
+	}
+	if err := index.RegisterSemanticDriver(paths.Extension); err != nil {
+		return nil, nil, err
+	}
+	db, err := index.Open(path, index.SemanticDriverName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := db.EnsureVectorTable(embed.Dim); err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	emb, err := embed.New(db.SQL(), paths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "note: %v\n      continuing with lexical search only\n\n", err)
+		return db, nil, nil
+	}
+	return db, emb, nil
 }
 
-func runIndex(ctx context.Context, dir, dbPath string, full bool) error {
-	db, err := openIndex(dbPath)
+func runIndex(ctx context.Context, dir, dbPath string, full, lexOnly bool) error {
+	db, emb, err := openIndex(dbPath, !lexOnly)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
 	fmt.Printf("index: %s\n", db.Path())
+	if emb != nil {
+		fmt.Printf("model: %s (%d dims)\n", emb.Name(), emb.Dim())
+	} else {
+		fmt.Println("model: none (lexical index only)")
+	}
+
+	opts := index.BuildOptions{Dir: dir, Full: full}
+	if emb != nil {
+		opts.Embedder = emb
+	}
 
 	start := time.Now()
 	last := time.Now()
-	p, err := index.Build(ctx, db, index.BuildOptions{
-		Dir:  dir,
-		Full: full,
-		OnProgress: func(p index.Progress) {
-			// Throttle so progress output does not dominate the work.
-			if !p.Finished && time.Since(last) < 100*time.Millisecond {
-				return
-			}
-			last = time.Now()
-			fmt.Printf("\r  %d/%d files  %d indexed  %d skipped  %d failed  %d chunks    ",
-				p.Done, p.Total, p.Indexed, p.Skipped, p.Failed, p.Chunks)
-		},
-	})
+	opts.OnProgress = func(p index.Progress) {
+		// Throttle so progress output does not dominate the work.
+		if !p.Finished && time.Since(last) < 100*time.Millisecond {
+			return
+		}
+		last = time.Now()
+		fmt.Printf("\r  %d/%d files  %d indexed  %d skipped  %d failed  %d chunks    ",
+			p.Done, p.Total, p.Indexed, p.Skipped, p.Failed, p.Chunks)
+	}
+
+	p, err := index.Build(ctx, db, opts)
 	fmt.Println()
 	if err != nil {
 		return err
@@ -106,7 +162,11 @@ func runIndex(ctx context.Context, dir, dbPath string, full bool) error {
 		return err
 	}
 	fmt.Printf("done in %v\n", time.Since(start).Round(time.Millisecond))
-	fmt.Printf("  sessions %d, chunks %d, projects %d\n", st.Sessions, st.Chunks, st.Projects)
+	fmt.Printf("  sessions %d, chunks %d, projects %d", st.Sessions, st.Chunks, st.Projects)
+	if st.Vectors >= 0 {
+		fmt.Printf(", vectors %d", st.Vectors)
+	}
+	fmt.Println()
 	if p.Failed > 0 {
 		fmt.Printf("  %d file(s) failed to parse\n", p.Failed)
 	}
@@ -125,8 +185,9 @@ type sessionHit struct {
 	Ranks     map[string]int
 }
 
-func runSearch(ctx context.Context, dbPath string, q search.Query, limit int, debug bool) error {
-	db, err := openIndex(dbPath)
+func runSearch(ctx context.Context, dbPath string, q search.Query, limit int, debug bool, fusion search.FusionConfig) error {
+	wantSemantic := fusion.Weights["semantic"] != 0
+	db, emb, err := openIndex(dbPath, wantSemantic)
 	if err != nil {
 		return err
 	}
@@ -145,10 +206,16 @@ func runSearch(ctx context.Context, dbPath string, q search.Query, limit int, de
 		q.Since += "T00:00:00Z"
 	}
 
-	eng := &search.Engine{
-		Rankers: []search.Ranker{&search.Lexical{DB: db.SQL()}},
-		Fusion:  search.DefaultFusion(),
+	rankers := []search.Ranker{&search.Lexical{DB: db.SQL()}}
+	if emb != nil && wantSemantic {
+		if st.Vectors <= 0 {
+			fmt.Fprintln(os.Stderr, "note: index has no embeddings; run 'pss --index' to add them")
+		} else {
+			rankers = append(rankers, &search.Semantic{DB: db.SQL(), Embedder: emb})
+		}
 	}
+
+	eng := &search.Engine{Rankers: rankers, Fusion: fusion}
 
 	t0 := time.Now()
 	hits, err := eng.Search(ctx, q)
