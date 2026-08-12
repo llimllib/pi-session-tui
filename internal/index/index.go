@@ -19,7 +19,7 @@ import (
 // SchemaVersion is bumped whenever the layout changes in a way that makes an
 // existing index unusable. Open refuses to use a database written by a
 // different version rather than failing in confusing ways later.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Meta keys. The embedding model and chunk size are recorded because an index
 // built with different values is silently wrong: vectors from two models are
@@ -46,8 +46,13 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project);
 CREATE INDEX IF NOT EXISTS sessions_started ON sessions(started_at);
 
+-- AUTOINCREMENT is required, not cosmetic. A plain INTEGER PRIMARY KEY reuses
+-- rowids freed by DELETE, and chunks_vec is keyed by chunk id. Incremental
+-- reindexing keeps unchanged chunks and inserts only new ones, so a recycled id
+-- would collide with a surviving vector: "UNIQUE constraint failed on
+-- chunks_vec primary key". AUTOINCREMENT guarantees ids are never reused.
 CREATE TABLE IF NOT EXISTS chunks (
-  id          INTEGER PRIMARY KEY,
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   msg_idx     INTEGER NOT NULL,
   role        TEXT NOT NULL,

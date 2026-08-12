@@ -2,8 +2,10 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -210,8 +212,8 @@ func TestMeta(t *testing.T) {
 	if v, _ := db.Meta("k"); v != "v2" {
 		t.Errorf("meta = %q, want v2 (upsert)", v)
 	}
-	if v, _ := db.Meta(MetaSchemaVersion); v != "1" {
-		t.Errorf("schema_version = %q, want 1", v)
+	if v, _ := db.Meta(MetaSchemaVersion); v != strconv.Itoa(SchemaVersion) {
+		t.Errorf("schema_version = %q, want %d", v, SchemaVersion)
 	}
 }
 
@@ -254,4 +256,157 @@ func TestSchemaVersionMismatch(t *testing.T) {
 	if _, err := Open(path, DriverName); err == nil {
 		t.Error("expected Open to refuse an index from a different schema version")
 	}
+}
+
+// Appending to a session must reuse chunks that did not change.
+//
+// Regression for two linked bugs. chunks.session_id declares ON DELETE CASCADE,
+// so the original code's DELETE + INSERT of the session row destroyed the very
+// chunks it had just marked for reuse. Chunk ids then climbed on every reindex,
+// and because chunks_vec is a virtual table that does not participate in
+// cascades, its rows were left orphaned -- 240 orphans after five rounds.
+//
+// The visible symptom was cost: reindexing a growing session scaled with total
+// size (405ms -> 2065ms) instead of with the appended text.
+func TestBuildReusesUnchangedChunks(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "--Users-me-code-proj--")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(sub, "s.jsonl")
+	write := func(n int) {
+		lines := []string{strings.Replace(strings.Replace(hdr, "%s", "grow", 1), "%s", "proj", 1)}
+		for i := 0; i < n; i++ {
+			lines = append(lines, userMsg(fmt.Sprintf("message number %d with distinct text", i)))
+		}
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db := openTest(t)
+	ctx := context.Background()
+
+	write(5)
+	if _, err := Build(ctx, db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	ids1 := chunkIDs(t, db, "grow")
+	if len(ids1) != 5 {
+		t.Fatalf("expected 5 chunks, got %d", len(ids1))
+	}
+
+	// Append five messages; the first five chunks must keep their ids.
+	write(10)
+	future := time.Now().Add(2 * time.Second)
+	os.Chtimes(p, future, future)
+	if _, err := Build(ctx, db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	ids2 := chunkIDs(t, db, "grow")
+	if len(ids2) != 10 {
+		t.Fatalf("expected 10 chunks, got %d", len(ids2))
+	}
+	for _, id := range ids1 {
+		if !contains(ids2, id) {
+			t.Errorf("chunk id %d was recreated instead of reused; ids now %v", id, ids2)
+		}
+	}
+}
+
+// Editing a session must drop the chunks that no longer exist.
+func TestBuildDropsRemovedChunks(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "--Users-me-code-proj--")
+	os.MkdirAll(sub, 0o755)
+	p := filepath.Join(sub, "s.jsonl")
+
+	writeMsgs := func(texts ...string) {
+		lines := []string{strings.Replace(strings.Replace(hdr, "%s", "edit", 1), "%s", "proj", 1)}
+		for _, t := range texts {
+			lines = append(lines, userMsg(t))
+		}
+		os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+	}
+
+	db := openTest(t)
+	ctx := context.Background()
+
+	writeMsgs("keep this text", "remove_me_marker text")
+	if _, err := Build(ctx, db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeMsgs("keep this text")
+	future := time.Now().Add(2 * time.Second)
+	os.Chtimes(p, future, future)
+	if _, err := Build(ctx, db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, _ := db.Stats()
+	if st.Chunks != 1 {
+		t.Errorf("chunks = %d, want 1", st.Chunks)
+	}
+	var n int
+	if err := db.SQL().QueryRow(
+		`SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '"remove_me_marker"'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("FTS still matches removed chunk (%d rows)", n)
+	}
+}
+
+// A session id whose file moved must not leave two rows behind.
+func TestBuildHandlesRenamedFile(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "--Users-me-code-proj--")
+	os.MkdirAll(sub, 0o755)
+	body := strings.Replace(strings.Replace(hdr, "%s", "moved", 1), "%s", "proj", 1) +
+		"\n" + userMsg("hello there") + "\n"
+
+	db := openTest(t)
+	ctx := context.Background()
+
+	os.WriteFile(filepath.Join(sub, "a.jsonl"), []byte(body), 0o644)
+	if _, err := Build(ctx, db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(sub, "a.jsonl"))
+	os.WriteFile(filepath.Join(sub, "b.jsonl"), []byte(body), 0o644)
+	if _, err := Build(ctx, db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, _ := db.Stats()
+	if st.Sessions != 1 {
+		t.Errorf("sessions = %d, want 1 after rename", st.Sessions)
+	}
+}
+
+func chunkIDs(t *testing.T, db *DB, sessionID string) []int64 {
+	t.Helper()
+	rows, err := db.SQL().Query(`SELECT id FROM chunks WHERE session_id = ? ORDER BY id`, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		rows.Scan(&id)
+		out = append(out, id)
+	}
+	return out
+}
+
+func contains(hay []int64, needle int64) bool {
+	for _, h := range hay {
+		if h == needle {
+			return true
+		}
+	}
+	return false
 }

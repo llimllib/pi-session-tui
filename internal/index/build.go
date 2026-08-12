@@ -161,8 +161,16 @@ func (d *DB) knownFiles() (map[string]fileState, error) {
 	return out, rows.Err()
 }
 
-// upsertSession replaces a session and its chunks in one transaction, so a
-// failure mid-write cannot leave a session with half its chunks.
+// upsertSession writes a session and its chunks in one transaction, so a failure
+// mid-write cannot leave a session with half its chunks.
+//
+// Chunks whose text is unchanged are kept rather than re-embedded. Sessions are
+// append-only -- pi adds messages at the end -- so when a live session is
+// reindexed almost every chunk is byte-identical to what is already stored.
+// Re-embedding all of them made the cost proportional to total session size
+// rather than to what changed: measured at 2.1s for a 200-chunk session where
+// only 40 chunks were new, and growing linearly as the session grew. Reuse makes
+// the cost proportional to the new text, which is what makes watch mode viable.
 func (d *DB) upsertSession(ctx context.Context, s *session.Session, opts BuildOptions) (int, error) {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -170,34 +178,12 @@ func (d *DB) upsertSession(ctx context.Context, s *session.Session, opts BuildOp
 	}
 	defer tx.Rollback()
 
-	// A file may have been renamed, or an id reused; clear both keys.
-	if err := deleteChunksTx(tx, s.ID); err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(`DELETE FROM sessions WHERE id = ? OR path = ?`, s.ID, s.Path); err != nil {
-		return 0, err
-	}
-
-	if _, err := tx.Exec(`
-		INSERT INTO sessions(id, path, cwd, project, started_at, mtime, size, n_msgs, preview)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
-		s.ID, s.Path, s.CWD, s.Project(),
-		s.StartedAt.UTC().Format(time.RFC3339),
-		s.ModTime.UnixNano(), s.Size, len(s.Messages), s.Preview(200),
-	); err != nil {
-		return 0, err
-	}
-
 	chunks := s.Chunks(opts.ChunkChars)
-	if len(chunks) == 0 {
-		return 0, tx.Commit()
-	}
 
 	// Enforce the model's token limit before anything reaches the embedder.
-	// sqlite-lembed segfaults on over-length input rather than erroring, so a
-	// single dense JSON blob in a session would otherwise kill the whole index
-	// build. Character-based chunking cannot predict this: 800 chars of prose is
-	// 162 tokens, but 800 chars of dense punctuation is 802.
+	// Character-based chunking cannot predict token count: 800 chars of prose is
+	// 162 tokens, but 800 chars of dense punctuation is 802. Over-length input is
+	// a clean error in the patched lembed fork and a segfault in upstream's build.
 	//
 	// Counting runs through tx, not the pooled *sql.DB: a query on a second
 	// connection would block on the lock this transaction holds and deadlock.
@@ -217,7 +203,61 @@ func (d *DB) upsertSession(ctx context.Context, s *session.Session, opts BuildOp
 		}
 		chunks = safe
 	}
-	if len(chunks) == 0 {
+
+	// Chunks already stored for this session, keyed by content and position.
+	// When embedding, only rows that already have a vector count as reusable;
+	// otherwise a previous lexical-only pass would leave chunks un-embedded
+	// forever.
+	reusable, err := reusableChunks(tx, s.ID, opts.Embedder != nil)
+	if err != nil {
+		return 0, err
+	}
+
+	keep := make(map[int64]bool, len(chunks))
+	var toInsert []session.TextBlock
+	for _, c := range chunks {
+		key := chunkKey{msgIdx: c.MsgIdx, role: c.Role, text: c.Text}
+		if id, ok := reusable[key]; ok && !keep[id] {
+			keep[id] = true
+			continue
+		}
+		toInsert = append(toInsert, c)
+	}
+
+	// Drop rows that are no longer part of the session (edited or removed text).
+	if err := deleteChunksExceptTx(tx, s.ID, keep); err != nil {
+		return 0, err
+	}
+
+	// Upsert the session row rather than DELETE + INSERT.
+	//
+	// chunks.session_id declares ON DELETE CASCADE, so deleting the session row
+	// would take every chunk with it -- including the ones just marked for reuse.
+	// That silently defeated reuse (chunk ids climbed 1..360 across five rounds
+	// of a 120-chunk session) and orphaned their vectors, since chunks_vec is a
+	// virtual table and does not participate in cascades.
+	//
+	// A different file claiming the same session id is still handled: the path
+	// conflict is cleared first, and ON CONFLICT(id) updates in place.
+	if _, err := tx.Exec(
+		`DELETE FROM sessions WHERE path = ? AND id <> ?`, s.Path, s.ID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO sessions(id, path, cwd, project, started_at, mtime, size, n_msgs, preview)
+		VALUES(?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+			path = excluded.path, cwd = excluded.cwd, project = excluded.project,
+			started_at = excluded.started_at, mtime = excluded.mtime,
+			size = excluded.size, n_msgs = excluded.n_msgs, preview = excluded.preview`,
+		s.ID, s.Path, s.CWD, s.Project(),
+		s.StartedAt.UTC().Format(time.RFC3339),
+		s.ModTime.UnixNano(), s.Size, len(s.Messages), s.Preview(200),
+	); err != nil {
+		return 0, err
+	}
+
+	if len(toInsert) == 0 {
 		return 0, tx.Commit()
 	}
 
@@ -235,8 +275,8 @@ func (d *DB) upsertSession(ctx context.Context, s *session.Session, opts BuildOp
 	}
 	defer insFTS.Close()
 
-	ids := make([]int64, 0, len(chunks))
-	for _, c := range chunks {
+	ids := make([]int64, 0, len(toInsert))
+	for _, c := range toInsert {
 		res, err := insChunk.ExecContext(ctx, s.ID, c.MsgIdx, c.Role, c.Text)
 		if err != nil {
 			return 0, err
@@ -261,13 +301,54 @@ func (d *DB) upsertSession(ctx context.Context, s *session.Session, opts BuildOp
 	return len(ids), tx.Commit()
 }
 
-// deleteChunksTx removes a session's chunks along with their FTS and vector
-// rows.
+// chunkKey identifies a chunk by content and position, so identical text in two
+// different messages is not treated as the same row.
+type chunkKey struct {
+	msgIdx int
+	role   string
+	text   string
+}
+
+// reusableChunks maps stored chunk content to row id. With requireVector set,
+// only rows that already have an embedding are returned.
+func reusableChunks(tx *sql.Tx, sessionID string, requireVector bool) (map[chunkKey]int64, error) {
+	q := `SELECT id, msg_idx, role, body FROM chunks WHERE session_id = ?`
+	if requireVector && tableExistsTx(tx, "chunks_vec") {
+		q = `SELECT c.id, c.msg_idx, c.role, c.body FROM chunks c
+		     WHERE c.session_id = ?
+		       AND EXISTS (SELECT 1 FROM chunks_vec v WHERE v.rowid = c.id)`
+	}
+	rows, err := tx.Query(q, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[chunkKey]int64{}
+	for rows.Next() {
+		var id int64
+		var k chunkKey
+		if err := rows.Scan(&id, &k.msgIdx, &k.role, &k.text); err != nil {
+			return nil, err
+		}
+		if _, dup := out[k]; !dup {
+			out[k] = id
+		}
+	}
+	return out, rows.Err()
+}
+
+// deleteChunksTx removes all of a session's chunks with their FTS and vector rows.
+func deleteChunksTx(tx *sql.Tx, sessionID string) error {
+	return deleteChunksExceptTx(tx, sessionID, nil)
+}
+
+// deleteChunksExceptTx removes a session's chunks other than those in keep.
 //
 // Neither chunks_fts (external-content) nor chunks_vec cascades from the chunks
 // table, so both must be maintained by hand. A stale row in either produces
 // search hits pointing at chunks that no longer exist.
-func deleteChunksTx(tx *sql.Tx, sessionID string) error {
+func deleteChunksExceptTx(tx *sql.Tx, sessionID string, keep map[int64]bool) error {
 	rows, err := tx.Query(`SELECT id, body FROM chunks WHERE session_id = ?`, sessionID)
 	if err != nil {
 		return err
@@ -276,27 +357,28 @@ func deleteChunksTx(tx *sql.Tx, sessionID string) error {
 		id   int64
 		body string
 	}
-	var all []row
+	var doomed []row
 	for rows.Next() {
 		var r row
 		if err := rows.Scan(&r.id, &r.body); err != nil {
 			rows.Close()
 			return err
 		}
-		all = append(all, r)
+		if !keep[r.id] {
+			doomed = append(doomed, r)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(all) == 0 {
+	if len(doomed) == 0 {
 		return nil
 	}
 
-	// Present only when built with the semantic driver.
 	hasVec := tableExistsTx(tx, "chunks_vec")
-
-	for _, r := range all {
+	for _, r := range doomed {
+		// External-content FTS5 needs the original text to remove its entry.
 		if _, err := tx.Exec(`INSERT INTO chunks_fts(chunks_fts, rowid, body) VALUES('delete', ?, ?)`,
 			r.id, r.body); err != nil {
 			return err
@@ -306,9 +388,11 @@ func deleteChunksTx(tx *sql.Tx, sessionID string) error {
 				return err
 			}
 		}
+		if _, err := tx.Exec(`DELETE FROM chunks WHERE id = ?`, r.id); err != nil {
+			return err
+		}
 	}
-	_, err = tx.Exec(`DELETE FROM chunks WHERE session_id = ?`, sessionID)
-	return err
+	return nil
 }
 
 func tableExistsTx(tx *sql.Tx, name string) bool {
