@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -409,4 +410,125 @@ func contains(hay []int64, needle int64) bool {
 		}
 	}
 	return false
+}
+
+// A stale index must be rebuilt automatically rather than reported as a fatal
+// error. The index is derived from the session files, so discarding it is always
+// safe, and telling the user to run a command is a worse experience than just
+// doing the work.
+func TestOpenOrResetRebuildsStaleIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "i.db")
+
+	db, err := Open(path, DriverName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetMeta(MetaSchemaVersion, "999"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	// Open must refuse.
+	if _, err := Open(path, DriverName); err == nil {
+		t.Fatal("Open accepted a stale index")
+	} else {
+		var stale *StaleIndexError
+		if !errors.As(err, &stale) {
+			t.Fatalf("expected StaleIndexError, got %T: %v", err, err)
+		}
+	}
+
+	// OpenOrReset must recover, reporting that it did.
+	db2, reset, err := OpenOrReset(path, DriverName)
+	if err != nil {
+		t.Fatalf("OpenOrReset failed: %v", err)
+	}
+	defer db2.Close()
+	if !reset {
+		t.Error("reset flag was false for a stale index")
+	}
+	if v, _ := db2.Meta(MetaSchemaVersion); v != strconv.Itoa(SchemaVersion) {
+		t.Errorf("schema_version = %q after reset, want %d", v, SchemaVersion)
+	}
+	st, err := db2.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Sessions != 0 || st.Chunks != 0 {
+		t.Errorf("reset index is not empty: %+v", st)
+	}
+}
+
+// A healthy index must be left alone.
+func TestOpenOrResetKeepsGoodIndex(t *testing.T) {
+	dir := writeCorpus(t, map[string][]string{"s1": {userMsg("keep me")}})
+	path := filepath.Join(t.TempDir(), "i.db")
+
+	db, _, err := OpenOrReset(path, DriverName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(context.Background(), db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db2, reset, err := OpenOrReset(path, DriverName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if reset {
+		t.Error("a current index was needlessly reset")
+	}
+	st, _ := db2.Stats()
+	if st.Sessions != 1 {
+		t.Errorf("sessions = %d after reopen, want 1", st.Sessions)
+	}
+}
+
+// Searching while a write transaction is open is what makes indexing
+// non-blocking, so assert WAL actually allows it through a second handle.
+func TestReaderQueriesDuringWrite(t *testing.T) {
+	dir := writeCorpus(t, map[string][]string{"s1": {userMsg("findable marker_ready")}})
+	path := filepath.Join(t.TempDir(), "i.db")
+
+	db, _, err := OpenOrReset(path, DriverName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := Build(context.Background(), db, BuildOptions{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := OpenReader(path, DriverName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	// Hold a write transaction open on the writer handle.
+	tx, err := db.SQL().Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO chunks(session_id, msg_idx, role, body)
+		VALUES('s1', 99, 'user', 'written inside the open transaction')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// The reader must still answer, seeing the pre-transaction snapshot.
+	var n int
+	if err := reader.SQL().QueryRow(
+		`SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '"marker_ready"'`).Scan(&n); err != nil {
+		t.Fatalf("reader blocked or failed during an open write tx: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("reader saw %d matches, want 1", n)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 }

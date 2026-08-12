@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -64,6 +65,45 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.queryID++
 		return m, clearStatusAfter(m.queryID, 6*time.Second)
+
+	case indexProgressMsg:
+		m.indexProg = msg.p
+		// Refresh counts so the footer tracks the build, and keep listening.
+		if st, err := m.idx.Stats(); err == nil {
+			m.stats = st
+		}
+		cmds := []tea.Cmd{waitForProgress(m.indexProgress)}
+		// Re-run the active query as the corpus grows, so results fill in while
+		// indexing proceeds. Throttled: re-searching on every progress report
+		// would run hundreds of queries during a full build.
+		if m.input.Value() != "" && !m.searching &&
+			time.Since(m.lastAutoSearch) > 2*time.Second {
+			m.lastAutoSearch = time.Now()
+			m.queryID++
+			m.searching = true
+			cmds = append(cmds, m.runSearch(m.queryID, m.query()))
+		}
+		return m, tea.Batch(cmds...)
+
+	case indexFinishedMsg:
+		m.indexing = false
+		m.stats = msg.stats
+		if msg.err != nil {
+			m.status, m.statusOK = "indexing failed: "+msg.err.Error(), false
+		} else {
+			m.status = fmt.Sprintf("indexed %d sessions · %d chunks",
+				msg.stats.Sessions, msg.stats.Chunks)
+			m.statusOK = true
+		}
+		m.queryID++
+		cmds := []tea.Cmd{clearStatusAfter(m.queryID, 5*time.Second)}
+		// Re-run the query so everything indexed after it ran is included.
+		if m.input.Value() != "" {
+			m.queryID++
+			m.searching = true
+			cmds = append(cmds, m.runSearch(m.queryID, m.query()))
+		}
+		return m, tea.Batch(cmds...)
 
 	case IndexUpdatedMsg:
 		if msg.Err != nil {

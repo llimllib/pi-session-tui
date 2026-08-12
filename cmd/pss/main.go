@@ -107,6 +107,10 @@ func main() {
 	}
 }
 
+// staleReset records whether the last openIndex call discarded an index written
+// by an older schema version, so the UI can say why it is indexing.
+var staleReset bool
+
 // openIndex opens the index, attaching semantic support when available.
 //
 // Semantic search is optional by design: if the extension or model is missing,
@@ -125,43 +129,94 @@ func runTUI(ctx context.Context, dir, dbPath string, fusion search.FusionConfig,
 	if err != nil {
 		return err
 	}
-	if st.Chunks == 0 {
-		return fmt.Errorf("index is empty: run 'pss --index' first")
+
+	// Queries run on a second, read-only connection so they are not queued behind
+	// the writer while a build or a watcher reindex holds it. WAL gives the reader
+	// a consistent snapshot, so results reflect everything committed so far.
+	readDB := db
+	readEmb := emb
+	if rdb, rerr := index.OpenReader(dbPath, driverFor(emb != nil)); rerr == nil {
+		defer rdb.Close()
+		readDB = rdb
+		if emb != nil {
+			// The reader connection needs its own model registration, since
+			// lembed scopes the loaded model to a connection.
+			if re, eerr := embed.New(rdb.SQL(), embed.DefaultPaths()); eerr == nil {
+				readEmb = re
+			}
+		}
 	}
 
-	rankers := []search.Ranker{&search.Lexical{DB: db.SQL()}}
+	rankers := []search.Ranker{&search.Lexical{DB: readDB.SQL()}}
 	semanticOn := false
-	if emb != nil && wantSemantic && st.Vectors > 0 {
-		rankers = append(rankers, &search.Semantic{DB: db.SQL(), Embedder: emb})
+	if readEmb != nil && wantSemantic {
+		// Include the semantic ranker even on an empty index: vectors appear as
+		// indexing proceeds, and a ranker returning nothing costs nothing.
+		rankers = append(rankers, &search.Semantic{DB: readDB.SQL(), Embedder: readEmb})
 		semanticOn = true
 	}
 
-	model, err := tui.New(db, &search.Engine{Rankers: rankers, Fusion: fusion}, semanticOn)
+	// Closed when the index is ready for the watcher to take over.
+	indexDone := make(chan struct{})
+
+	opts := tui.Options{SemanticOn: semanticOn}
+	if st.Chunks == 0 {
+		// Nothing to search yet: build in the background rather than exiting
+		// with instructions. The index is derived data, so this is always safe.
+		opts.IndexReason = "Building the search index for the first time."
+		if staleReset {
+			opts.IndexReason = "Index format changed, so it is being rebuilt."
+		}
+		bopts := index.BuildOptions{Dir: dir}
+		if emb != nil {
+			bopts.Embedder = emb
+		}
+		opts.StartIndexing = func(report func(index.Progress)) error {
+			defer close(indexDone)
+			bopts.OnProgress = report
+			_, err := index.Build(ctx, db, bopts)
+			return err
+		}
+	} else {
+		close(indexDone)
+	}
+
+	model, err := tui.New(readDB, &search.Engine{Rankers: rankers, Fusion: fusion}, opts)
 	if err != nil {
 		return err
 	}
 
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(ctx))
 
-	// Watch in the background and tell the UI when the index changes, so a
-	// session finished in another terminal becomes searchable without a restart.
+	// Watch in the background so a session finished in another terminal becomes
+	// searchable without a restart.
+	//
+	// Started only after any initial build finishes. The writer handle is pinned
+	// to one connection and the embedding model is not safe for concurrent use,
+	// so a watcher writing while a build is running would serialize badly at best
+	// and previously segfaulted the process.
 	if watch {
-		opts := index.BuildOptions{Dir: dir}
+		bopts := index.BuildOptions{Dir: dir}
 		if emb != nil {
-			opts.Embedder = emb
+			bopts.Embedder = emb
 		}
-		if w, werr := index.NewWatcher(db, opts); werr == nil {
+		wctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			<-indexDone // closed immediately when no initial build is needed
+			w, werr := index.NewWatcher(db, bopts)
+			if werr != nil {
+				return
+			}
 			defer w.Close()
-			wctx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			go w.Run(wctx, func(ev index.WatchEvent) {
+			w.Run(wctx, func(ev index.WatchEvent) {
 				p.Send(tui.IndexUpdatedMsg{
 					Files:  len(ev.Files),
 					Chunks: ev.Chunks,
 					Err:    ev.Err,
 				})
 			})
-		}
+		}()
 	}
 
 	_, err = p.Run()
@@ -169,6 +224,14 @@ func runTUI(ctx context.Context, dir, dbPath string, fusion search.FusionConfig,
 }
 
 // runExport renders a single session file to Markdown.
+// driverFor names the driver matching the current semantic capability.
+func driverFor(semantic bool) string {
+	if semantic {
+		return index.SemanticDriverName
+	}
+	return index.DriverName
+}
+
 func runExport(ctx context.Context, sessionPath string) error {
 	r, err := export.Session(ctx, sessionPath, export.Options{MaxOutputLines: 20})
 	if err != nil {
@@ -188,7 +251,10 @@ func openIndex(path string, wantSemantic bool) (*index.DB, *embed.Embedder, erro
 	}
 
 	if !wantSemantic {
-		db, err := index.Open(path, index.DriverName)
+		db, reset, err := index.OpenOrReset(path, index.DriverName)
+		if reset {
+			fmt.Fprintln(os.Stderr, "note: index rebuilt for a new schema version")
+		}
 		return db, nil, err
 	}
 
@@ -201,9 +267,12 @@ func openIndex(path string, wantSemantic bool) (*index.DB, *embed.Embedder, erro
 	if err := index.RegisterSemanticDriver(paths.Extension); err != nil {
 		return nil, nil, err
 	}
-	db, err := index.Open(path, index.SemanticDriverName)
+	db, reset, err := index.OpenOrReset(path, index.SemanticDriverName)
 	if err != nil {
 		return nil, nil, err
+	}
+	if reset {
+		staleReset = true
 	}
 	if err := db.EnsureVectorTable(embed.Dim); err != nil {
 		db.Close()

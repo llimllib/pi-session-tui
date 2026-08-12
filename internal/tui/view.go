@@ -65,6 +65,16 @@ func (m Model) headerView() string {
 		badges = append(badges, "since:"+m.since)
 	}
 
+	if m.indexing {
+		p := m.indexProg
+		if p.Total > 0 {
+			badges = append(badges,
+				fmt.Sprintf("indexing %d%%", p.Done*100/p.Total))
+		} else {
+			badges = append(badges, "indexing")
+		}
+	}
+
 	title := "pi session search"
 	right := strings.Join(badges, " · ")
 
@@ -241,6 +251,14 @@ func (m Model) footerView() string {
 		if m.cursor > 0 || len(m.results) > m.visibleRows() {
 			left += fmt.Sprintf("  ·  %d/%d", m.cursor+1, len(m.results))
 		}
+	case m.indexing:
+		p := m.indexProg
+		if p.Total > 0 {
+			left = fmt.Sprintf("indexing %d/%d files · %d chunks · searchable now",
+				p.Done, p.Total, m.stats.Chunks)
+		} else {
+			left = "indexing…"
+		}
 	default:
 		left = fmt.Sprintf("%d sessions · %d chunks", m.stats.Sessions, m.stats.Chunks)
 	}
@@ -263,6 +281,31 @@ func (m Model) footerView() string {
 func (m Model) emptyStateView() string {
 	rows := m.visibleRows()
 	w := m.width
+
+	if m.indexing {
+		lines := []string{""}
+		if m.indexReason != "" {
+			lines = append(lines,
+				styleMeta.Render(truncate("  "+m.indexReason, w)), "")
+		}
+		p := m.indexProg
+		if p.Total > 0 {
+			lines = append(lines,
+				styleOK.Render(truncate(fmt.Sprintf("  Indexing %d of %d sessions…",
+					p.Done, p.Total), w)),
+				styleMeta.Render(truncate(progressBar(p.Done, p.Total, minInt(40, w-4)), w)))
+		} else {
+			lines = append(lines, styleOK.Render(truncate("  Starting…", w)))
+		}
+		lines = append(lines, "",
+			styleMeta.Render(truncate("  You can search already; results improve", w)),
+			styleMeta.Render(truncate("  as indexing proceeds.", w)))
+		for len(lines) < rows {
+			lines = append(lines, "")
+		}
+		return strings.Join(lines[:rows], "\n") + "\n"
+	}
+
 	lines := []string{
 		"",
 		styleMeta.Render(truncate(fmt.Sprintf("  Search %d sessions (%d chunks).",
@@ -407,4 +450,17 @@ func truncateStyled(s string, n int) string {
 // Used by tests to assert the view never exceeds the terminal width.
 func visibleWidth(s string) int {
 	return lipgloss.Width(stripANSI(s))
+}
+
+// progressBar renders a simple bar, indented to match surrounding text.
+func progressBar(done, total, width int) string {
+	if width < 6 || total <= 0 {
+		return ""
+	}
+	inner := width - 2
+	filled := done * inner / total
+	if filled > inner {
+		filled = inner
+	}
+	return "  [" + strings.Repeat("=", filled) + strings.Repeat(" ", inner-filled) + "]"
 }

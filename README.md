@@ -8,9 +8,12 @@ Everything runs locally: no API keys, no network at query time.
 ```bash
 make setup    # downloads the embedding model, builds sqlite-lembed (~30s)
 make build
-./pss --index # ~2 minutes for ~1000 sessions
-./pss         # interactive search
+./pss         # indexes on first run, searchable while it builds
 ```
+
+The first run builds the index in the background (~2 minutes for ~1000
+sessions) and is searchable immediately, with results filling in as it
+progresses. `./pss --index` builds it up front instead.
 
 ## Usage
 
@@ -70,6 +73,14 @@ the new text embedded:
 
 Watch mode coalesces bursts: pi writes once per message, so events are batched
 and reindexed after a two-second lull rather than per write.
+
+If the index was written by an older version of `pss`, it is discarded and
+rebuilt automatically -- everything in it is derived from the session files, so
+nothing is lost but the rebuild time.
+
+Search stays available during a build because queries run on a second, read-only
+SQLite connection. WAL gives that connection a consistent snapshot while the
+writer holds a transaction, so results reflect everything committed so far.
 
 ## Notes
 

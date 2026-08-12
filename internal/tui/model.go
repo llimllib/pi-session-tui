@@ -67,16 +67,39 @@ type Model struct {
 
 	preview []search.ContextMessage
 
+	startIndex    func(func(index.Progress)) error
+	indexProgress chan index.Progress
+
 	semanticOn bool
 	stats      index.Stats
 
 	// indexUpdates counts files reindexed by the watcher this session, shown as
 	// a hint that the corpus is live.
 	indexUpdates int
+
+	// Background indexing state. Search stays available throughout: SQLite in
+	// WAL mode lets readers query while a writer holds a transaction, and
+	// indexing commits once per session, so results appear as they are indexed.
+	indexing    bool
+	indexProg   index.Progress
+	indexReason string // why indexing started, shown to the user
+	// lastAutoSearch throttles automatic re-searching during a build.
+	lastAutoSearch time.Time
+}
+
+// Options configures the interface.
+type Options struct {
+	SemanticOn bool
+	// IndexReason is non-empty when the index needs building at startup, e.g.
+	// because it was rebuilt for a new schema version. Shown to the user.
+	IndexReason string
+	// StartIndexing runs a full index build, reporting progress. When set, the
+	// UI starts it immediately and stays usable while it runs.
+	StartIndexing func(func(index.Progress)) error
 }
 
 // New builds the initial model.
-func New(idx *index.DB, engine *search.Engine, semanticOn bool) (Model, error) {
+func New(idx *index.DB, engine *search.Engine, opts Options) (Model, error) {
 	st, err := idx.Stats()
 	if err != nil {
 		return Model{}, err
@@ -89,19 +112,62 @@ func New(idx *index.DB, engine *search.Engine, semanticOn bool) (Model, error) {
 	in.CharLimit = 500
 
 	return Model{
-		db:          idx.SQL(),
-		engine:      engine,
-		idx:         idx,
-		input:       in,
-		mode:        modeSearch,
-		showPreview: true,
-		semanticOn:  semanticOn,
-		stats:       st,
+		db:            idx.SQL(),
+		engine:        engine,
+		idx:           idx,
+		input:         in,
+		mode:          modeSearch,
+		showPreview:   true,
+		semanticOn:    opts.SemanticOn,
+		stats:         st,
+		indexing:      opts.StartIndexing != nil,
+		indexReason:   opts.IndexReason,
+		startIndex:    opts.StartIndexing,
+		indexProgress: make(chan index.Progress, 4),
 	}, nil
 }
 
 func (m Model) Init() tea.Cmd {
+	if m.startIndex != nil {
+		return tea.Batch(textinput.Blink, m.runIndexing())
+	}
 	return textinput.Blink
+}
+
+// runIndexing builds the index in the background.
+//
+// Progress arrives through a channel drained by a polling command rather than
+// Program.Send, so the model stays the single owner of its state.
+func (m Model) runIndexing() tea.Cmd {
+	prog := m.indexProgress
+	fn := m.startIndex
+	idx := m.idx
+	return tea.Batch(
+		func() tea.Msg {
+			err := fn(func(p index.Progress) {
+				// Non-blocking: dropping intermediate progress is fine, the
+				// final report always lands via indexFinishedMsg.
+				select {
+				case prog <- p:
+				default:
+				}
+			})
+			st, _ := idx.Stats()
+			return indexFinishedMsg{stats: st, err: err}
+		},
+		waitForProgress(prog),
+	)
+}
+
+// waitForProgress blocks until the next progress report, then reschedules.
+func waitForProgress(ch chan index.Progress) tea.Cmd {
+	return func() tea.Msg {
+		p, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return indexProgressMsg{p: p}
+	}
 }
 
 // --- messages ---
@@ -131,6 +197,15 @@ type exportDoneMsg struct {
 }
 
 type clearStatusMsg struct{ seq int }
+
+// indexProgressMsg carries background indexing progress.
+type indexProgressMsg struct{ p index.Progress }
+
+// indexFinishedMsg reports that background indexing ended.
+type indexFinishedMsg struct {
+	stats index.Stats
+	err   error
+}
 
 // IndexUpdatedMsg reports that the background watcher reindexed files. Exported
 // because the watcher lives outside this package and sends it via Program.Send.

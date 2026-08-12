@@ -8,6 +8,7 @@ package index
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -111,12 +112,53 @@ func Open(path, driver string) (*DB, error) {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 
+	// One connection, always.
+	//
+	// sqlite-lembed keeps its loaded model in temp.lembed_models, which is scoped
+	// to a connection: a second pooled connection would have no model registered.
+	// Worse, the underlying llama_context is not safe for concurrent use, and two
+	// goroutines embedding at once (a background index build plus the file
+	// watcher) segfaulted the process. Pinning to a single connection serializes
+	// all access through SQLite's own locking.
+	//
+	// This costs little here: reads are microseconds and WAL still lets a reader
+	// proceed while a writer holds a transaction on the *same* connection is not
+	// possible -- so callers that must read during a long write use a separate
+	// read-only DB handle (see OpenReader).
+	sdb.SetMaxOpenConns(1)
+	sdb.SetMaxIdleConns(1)
+	sdb.SetConnMaxLifetime(0)
+
 	db := &DB{sql: sdb, path: path}
 	if err := db.init(); err != nil {
 		sdb.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// OpenReader opens a second, read-only handle to an existing index.
+//
+// Needed because the writer handle is pinned to a single connection: while a
+// build holds it, queries on that handle would queue behind the transaction. A
+// separate connection in WAL mode reads a consistent snapshot concurrently,
+// which is what makes searching during indexing possible.
+//
+// The caller must not write through this handle.
+func OpenReader(path, driver string) (*DB, error) {
+	dsn := path + "?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on&mode=ro"
+	sdb, err := sql.Open(driver, dsn)
+	if err != nil {
+		return nil, err
+	}
+	// Also pinned: each connection would need its own lembed model registration.
+	sdb.SetMaxOpenConns(1)
+	sdb.SetMaxIdleConns(1)
+	if err := sdb.Ping(); err != nil {
+		sdb.Close()
+		return nil, fmt.Errorf("open reader %s: %w", path, err)
+	}
+	return &DB{sql: sdb, path: path}, nil
 }
 
 func (d *DB) init() error {
@@ -137,9 +179,57 @@ func (d *DB) init() error {
 	case strconv.Itoa(SchemaVersion):
 		return nil
 	default:
-		return fmt.Errorf("index at %s has schema version %s, this build expects %d: delete it and reindex",
-			d.path, got, SchemaVersion)
+		return &StaleIndexError{Path: d.path, Found: got, Want: SchemaVersion}
 	}
+}
+
+// StaleIndexError reports an index written by a different schema version.
+//
+// A distinct type rather than a plain error so callers can recover: the index is
+// a derived cache that can always be rebuilt from the session files, so the right
+// response is to discard and rebuild it, not to make the user run a command.
+type StaleIndexError struct {
+	Path  string
+	Found string
+	Want  int
+}
+
+func (e *StaleIndexError) Error() string {
+	return fmt.Sprintf("index at %s has schema version %s, this build expects %d",
+		e.Path, e.Found, e.Want)
+}
+
+// Reset deletes the index files and recreates an empty database.
+//
+// Everything in the index is derived from the session files, so discarding it
+// loses nothing but the time to rebuild.
+func Reset(path, driver string) (*DB, error) {
+	// -wal and -shm must go too, or SQLite may recover the old content.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("removing stale index %s%s: %w", path, suffix, err)
+		}
+	}
+	return Open(path, driver)
+}
+
+// OpenOrReset opens the index, rebuilding it from scratch if it was written by a
+// different schema version. The bool reports whether a reset happened, so the
+// caller can tell the user why indexing is about to run.
+func OpenOrReset(path, driver string) (*DB, bool, error) {
+	db, err := Open(path, driver)
+	if err == nil {
+		return db, false, nil
+	}
+	var stale *StaleIndexError
+	if !errors.As(err, &stale) {
+		return nil, false, err
+	}
+	db, err = Reset(path, driver)
+	if err != nil {
+		return nil, false, err
+	}
+	return db, true, nil
 }
 
 // Close closes the database.
