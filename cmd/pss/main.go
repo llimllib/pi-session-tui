@@ -1,34 +1,269 @@
 // Command pss searches pi agent sessions.
 //
-// Milestone 1: parse and report. No index or TUI yet, so parsing can be
-// verified against the real corpus from the command line.
+// Milestones 1-2: parse sessions, build a SQLite index, and search it
+// lexically. Everything is exercised from the command line before a TUI
+// exists, so failures are debuggable outside a render loop.
 package main
 
 import (
+	"context"
+	"database/sql"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/llimllib/pi-session-search/internal/index"
+	"github.com/llimllib/pi-session-search/internal/search"
 	"github.com/llimllib/pi-session-search/internal/session"
 )
 
 func main() {
-	dir := flag.String("dir", session.DefaultDir(), "session directory")
-	stats := flag.Bool("stats", false, "parse every session and report corpus statistics")
-	limit := flag.Int("limit", 0, "parse at most N sessions (0 = all)")
-	verbose := flag.Bool("v", false, "report per-file parse problems")
+	var (
+		dir      = flag.String("dir", session.DefaultDir(), "session directory")
+		dbPath   = flag.String("db", index.DefaultPath(), "index database path")
+		doStats  = flag.Bool("stats", false, "parse sessions and report corpus statistics")
+		doIndex  = flag.Bool("index", false, "build or update the index")
+		full     = flag.Bool("full", false, "with --index, reindex every session")
+		query    = flag.String("search", "", "search the index")
+		project  = flag.String("project", "", "restrict search to a project")
+		since    = flag.String("since", "", "restrict search to sessions on or after this date (YYYY-MM-DD)")
+		limit    = flag.Int("n", 10, "number of results")
+		showRank = flag.Bool("debug", false, "show per-ranker positions and fused scores")
+		limitN   = flag.Int("limit", 0, "with --stats, parse at most N sessions")
+		verbose  = flag.Bool("v", false, "report per-file parse problems")
+	)
 	flag.Parse()
 
-	if !*stats {
-		fmt.Fprintln(os.Stderr, "usage: pss --stats [--dir D] [--limit N] [-v]")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	var err error
+	switch {
+	case *doStats:
+		err = runStats(*dir, *limitN, *verbose)
+	case *doIndex:
+		err = runIndex(ctx, *dir, *dbPath, *full)
+	case *query != "":
+		err = runSearch(ctx, *dbPath, search.Query{
+			Text: *query, Project: *project, Since: *since,
+		}, *limit, *showRank)
+	default:
+		fmt.Fprintln(os.Stderr, "usage:")
+		fmt.Fprintln(os.Stderr, "  pss --index [--full]        build or update the index")
+		fmt.Fprintln(os.Stderr, "  pss --search QUERY [-n N]   search")
+		fmt.Fprintln(os.Stderr, "  pss --stats                 corpus statistics")
+		flag.PrintDefaults()
 		os.Exit(2)
 	}
-	if err := runStats(*dir, *limit, *verbose); err != nil {
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
+}
+
+func openIndex(path string) (*index.DB, error) {
+	if err := index.CheckFTS5(); err != nil {
+		return nil, err
+	}
+	return index.Open(path, index.DriverName)
+}
+
+func runIndex(ctx context.Context, dir, dbPath string, full bool) error {
+	db, err := openIndex(dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	fmt.Printf("index: %s\n", db.Path())
+
+	start := time.Now()
+	last := time.Now()
+	p, err := index.Build(ctx, db, index.BuildOptions{
+		Dir:  dir,
+		Full: full,
+		OnProgress: func(p index.Progress) {
+			// Throttle so progress output does not dominate the work.
+			if !p.Finished && time.Since(last) < 100*time.Millisecond {
+				return
+			}
+			last = time.Now()
+			fmt.Printf("\r  %d/%d files  %d indexed  %d skipped  %d failed  %d chunks    ",
+				p.Done, p.Total, p.Indexed, p.Skipped, p.Failed, p.Chunks)
+		},
+	})
+	fmt.Println()
+	if err != nil {
+		return err
+	}
+
+	st, err := db.Stats()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("done in %v\n", time.Since(start).Round(time.Millisecond))
+	fmt.Printf("  sessions %d, chunks %d, projects %d\n", st.Sessions, st.Chunks, st.Projects)
+	if p.Failed > 0 {
+		fmt.Printf("  %d file(s) failed to parse\n", p.Failed)
+	}
+	return nil
+}
+
+// sessionHit aggregates chunk hits up to the session that contains them.
+type sessionHit struct {
+	Project   string
+	StartedAt string
+	Preview   string
+	Path      string
+	Score     float64
+	Chunks    int
+	BestChunk search.ChunkID
+	Ranks     map[string]int
+}
+
+func runSearch(ctx context.Context, dbPath string, q search.Query, limit int, debug bool) error {
+	db, err := openIndex(dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	st, err := db.Stats()
+	if err != nil {
+		return err
+	}
+	if st.Chunks == 0 {
+		return fmt.Errorf("index is empty: run 'pss --index' first")
+	}
+
+	// Normalize a YYYY-MM-DD filter to the RFC3339 form stored in the index.
+	if q.Since != "" && len(q.Since) == 10 {
+		q.Since += "T00:00:00Z"
+	}
+
+	eng := &search.Engine{
+		Rankers: []search.Ranker{&search.Lexical{DB: db.SQL()}},
+		Fusion:  search.DefaultFusion(),
+	}
+
+	t0 := time.Now()
+	hits, err := eng.Search(ctx, q)
+	if err != nil {
+		return err
+	}
+	elapsed := time.Since(t0)
+
+	if len(hits) == 0 {
+		fmt.Printf("no results for %q (%v)\n", q.Text, elapsed.Round(time.Microsecond))
+		return nil
+	}
+
+	sessions, order, err := groupBySession(ctx, db.SQL(), hits)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("%d chunk hits in %d sessions for %q (%v)\n\n",
+		len(hits), len(order), q.Text, elapsed.Round(time.Microsecond))
+
+	for i, id := range order {
+		if i >= limit {
+			break
+		}
+		h := sessions[id]
+		date := h.StartedAt
+		if len(date) >= 10 {
+			date = date[:10]
+		}
+		fmt.Printf("%2d. %-34s %s  score %.4f  (%d chunk%s)\n",
+			i+1, truncate(h.Project, 34), date, h.Score, h.Chunks, plural(h.Chunks))
+
+		ex, err := search.Excerpt(ctx, db.SQL(), h.BestChunk, q.Text, 24)
+		if err == nil && ex != "" {
+			fmt.Printf("    %s\n", truncate(collapse(ex), 100))
+		}
+		if debug {
+			fmt.Printf("    ranks=%v  chunk=%d\n", h.Ranks, h.BestChunk)
+			fmt.Printf("    %s\n", h.Path)
+		}
+		fmt.Println()
+	}
+	return nil
+}
+
+// groupBySession rolls chunk-level scores up to sessions.
+//
+// A session's score is the best score among its chunks, not the sum: a session
+// that discusses the topic once, well, should outrank one that mentions it in
+// passing several times. Chunk count is reported separately and used only to
+// break ties.
+func groupBySession(ctx context.Context, db *sql.DB, hits []search.Scored) (map[string]*sessionHit, []string, error) {
+	byChunk := make(map[search.ChunkID]search.Scored, len(hits))
+	idList := make([]any, 0, len(hits))
+	for _, h := range hits {
+		byChunk[h.ID] = h
+		idList = append(idList, int64(h.ID))
+	}
+
+	rows, err := db.QueryContext(ctx, `
+		SELECT c.id, s.id, s.project, s.started_at, s.preview, s.path
+		FROM chunks c JOIN sessions s ON s.id = c.session_id
+		WHERE c.id IN (`+placeholders(len(idList))+`)`, idList...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]*sessionHit{}
+	for rows.Next() {
+		var chunkID search.ChunkID
+		var sid, project, started, preview, path string
+		if err := rows.Scan(&chunkID, &sid, &project, &started, &preview, &path); err != nil {
+			return nil, nil, err
+		}
+		sc := byChunk[chunkID]
+		h, ok := out[sid]
+		if !ok {
+			h = &sessionHit{Project: project, StartedAt: started, Preview: preview, Path: path}
+			out[sid] = h
+		}
+		h.Chunks++
+		if sc.Score > h.Score {
+			h.Score = sc.Score
+			h.BestChunk = chunkID
+			h.Ranks = sc.Ranks
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	order := make([]string, 0, len(out))
+	for id := range out {
+		order = append(order, id)
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := out[order[i]], out[order[j]]
+		if a.Score != b.Score {
+			return a.Score > b.Score
+		}
+		if a.Chunks != b.Chunks {
+			return a.Chunks > b.Chunks
+		}
+		return order[i] < order[j]
+	})
+	return out, order, nil
+}
+
+func placeholders(n int) string {
+	if n == 0 {
+		return "NULL"
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
 func runStats(dir string, limit int, verbose bool) error {
@@ -45,9 +280,8 @@ func runStats(dir string, limit int, verbose bool) error {
 	var (
 		ok, failed, skippedLines int
 		msgs, proseBlocks        int
-		chunks                   int
+		chunks, maxChunk         int
 		proseBytes               int64
-		maxChunk                 int
 		projects                 = map[string]int{}
 		oldest, newest           time.Time
 	)
@@ -69,7 +303,6 @@ func runStats(dir string, limit int, verbose bool) error {
 		}
 		msgs += len(s.Messages)
 		projects[s.Project()]++
-
 		for _, p := range s.Prose() {
 			proseBlocks++
 			proseBytes += int64(len(p.Text))
@@ -89,9 +322,8 @@ func runStats(dir string, limit int, verbose bool) error {
 			}
 		}
 	}
-	elapsed := time.Since(t1)
 
-	fmt.Printf("\nparsed        %d ok, %d failed in %v\n", ok, failed, elapsed.Round(time.Millisecond))
+	fmt.Printf("\nparsed        %d ok, %d failed in %v\n", ok, failed, time.Since(t1).Round(time.Millisecond))
 	fmt.Printf("skipped lines %d (partial writes are expected)\n", skippedLines)
 	fmt.Printf("messages      %d\n", msgs)
 	fmt.Printf("prose blocks  %d (%.1f MB)\n", proseBlocks, float64(proseBytes)/1e6)
@@ -123,4 +355,24 @@ func runStats(dir string, limit int, verbose bool) error {
 		fmt.Printf("  %4d  %s\n", e.n, e.name)
 	}
 	return nil
+}
+
+func collapse(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	if n <= 1 {
+		return string(r[:n])
+	}
+	return string(r[:n-1]) + "…"
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
 }
