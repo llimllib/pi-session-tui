@@ -52,7 +52,8 @@ Alternatives tested and rejected:
   documented fallback, not the primary path.
 - **sqlite-lembed** — chosen. Prebuilt macOS arm64 dylib, so no llama.cpp
   build. Verified: quality identical to the CLI (3/4), vectors agree with
-  the CLI at **cosine 0.999854**, 1.7ms/embed → **5.3 min** for 185k blocks.
+  the CLI at **cosine 0.999854**, 1.7ms/embed → **~67s** for the real corpus
+  of 39,361 chunks.
 
 Decisive advantage: `lembed`, `vec0`, and FTS5 coexist in one connection, so
 indexing is one SQL statement and hybrid search is another. That is simpler
@@ -64,7 +65,7 @@ Accepted costs, both real:
    Nov 2024, self-described work-in-progress, llama.cpp pinned to a 2024
    commit. It works today and will not rot on disk, but expect no fixes.
 2. **CPU-only.** Zero Metal symbols in the prebuilt dylib. Hence 1.7ms vs
-   llama.cpp's 1.1ms. Irrelevant at 5.3 min once.
+   llama.cpp's 1.1ms. Irrelevant at ~67s once.
 
 Mitigation: keep `llama-embedding` as a fallback. Cosine 0.999854 proves the
 two paths are interchangeable, so an index built with one is valid for the
@@ -94,13 +95,26 @@ in CI, not in a developer's shell history.
 
 Measured, not estimated:
 
+Measured with `pss --stats` over the real corpus (an earlier estimate of
+185,595 text blocks was wrong: it came from `wc -l` on jq output, which counts
+output *lines*, so multi-line messages inflated it roughly 6x).
+
 | Property | Value |
 |---|---|
-| Session files | 951 `.jsonl` |
-| Project directories | 357 |
+| Session files | 951 `.jsonl`, all parse cleanly |
+| Messages | 91,683 |
+| Prose blocks (user+assistant text) | **31,992** (11.8 MB) |
+| Chunks at 800 chars | **39,361** |
+| Distinct projects | 320 |
+| Date range | 2026-02-02 .. 2026-08-12 |
 | On-disk total | 200MB |
-| User+assistant prose | 12MB across 185,595 text blocks |
-| Avg text block | 284 chars |
+| Full parse time | 2.2s |
+
+Cross-checked independently with jq: 32,015 text blocks, of which 22 are
+whitespace-only and dropped by the parser.
+
+The corpus is 5.8x smaller than first estimated, which moves indexing from
+minutes to about a minute — see §5.
 
 ### Stored file format
 
@@ -212,8 +226,9 @@ Embedding happens inside SQLite; vectors never round-trip through Go.
 
 - **Incremental.** Skip files whose `(path, mtime, size)` are unchanged.
   Reindexing after a day's work should touch only a handful of files.
-- **Full build:** ~5.3 min for 185k blocks, in a transaction, with progress
-  reported to the TUI.
+- **Full build:** 39,361 chunks at 1.7ms/embed is **~67 seconds**, in a
+  transaction, with progress reported to the TUI. (The design originally
+  budgeted 5.3 min against an inflated block count.)
 - **Deletions:** sessions whose files vanished are removed; `ON DELETE
   CASCADE` clears chunks, and vec/FTS rows are deleted alongside.
 - Run indexing in a goroutine that emits `tea.Msg` progress. The TUI stays
