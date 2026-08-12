@@ -16,10 +16,14 @@ import (
 	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/llimllib/pi-session-search/internal/embed"
+	"github.com/llimllib/pi-session-search/internal/export"
 	"github.com/llimllib/pi-session-search/internal/index"
 	"github.com/llimllib/pi-session-search/internal/search"
 	"github.com/llimllib/pi-session-search/internal/session"
+	"github.com/llimllib/pi-session-search/internal/tui"
 )
 
 func main() {
@@ -41,7 +45,19 @@ func main() {
 		rrfK     = flag.Float64("rrf-k", 60, "RRF damping constant: smaller favors top ranks")
 		wSem     = flag.Float64("w-semantic", 1, "weight for the semantic ranker")
 		wLex     = flag.Float64("w-lexical", 1, "weight for the lexical ranker")
+		doExport = flag.String("export", "", "export a session file to Markdown and exit")
 	)
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "pss - search pi agent sessions")
+		fmt.Fprintln(os.Stderr, "\nusage:")
+		fmt.Fprintln(os.Stderr, "  pss                                interactive search (default)")
+		fmt.Fprintln(os.Stderr, "  pss --index [--full] [--lexical]   build or update the index")
+		fmt.Fprintln(os.Stderr, "  pss --search QUERY [-n N] [--debug]")
+		fmt.Fprintln(os.Stderr, "  pss --export SESSION.jsonl         render one session to Markdown")
+		fmt.Fprintln(os.Stderr, "  pss --stats                        corpus statistics")
+		fmt.Fprintln(os.Stderr, "\nflags:")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -66,13 +82,20 @@ func main() {
 		err = runSearch(ctx, *dbPath, search.Query{
 			Text: *query, Project: *project, Since: *since,
 		}, *limit, *showRank, fusion)
+	case *doExport != "":
+		err = runExport(ctx, *doExport)
 	default:
-		fmt.Fprintln(os.Stderr, "usage:")
-		fmt.Fprintln(os.Stderr, "  pss --index [--full] [--lexical]   build or update the index")
-		fmt.Fprintln(os.Stderr, "  pss --search QUERY [-n N] [--debug]")
-		fmt.Fprintln(os.Stderr, "  pss --stats                        corpus statistics")
-		flag.PrintDefaults()
-		os.Exit(2)
+		// No subcommand: run the interactive UI.
+		fusion := search.DefaultFusion()
+		fusion.K = *rrfK
+		fusion.Weights = map[string]float64{"semantic": *wSem, "lexical": *wLex}
+		if *lexOnly {
+			fusion.Weights["semantic"] = 0
+		}
+		if *semOnly {
+			fusion.Weights["lexical"] = 0
+		}
+		err = runTUI(ctx, *dbPath, fusion)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -85,6 +108,54 @@ func main() {
 // Semantic search is optional by design: if the extension or model is missing,
 // the index still opens and lexical search still works. A keyword search is
 // useful, and reporting what to install beats refusing to run.
+// runTUI starts the interactive interface.
+func runTUI(ctx context.Context, dbPath string, fusion search.FusionConfig) error {
+	wantSemantic := fusion.Weights["semantic"] != 0
+	db, emb, err := openIndex(dbPath, wantSemantic)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	st, err := db.Stats()
+	if err != nil {
+		return err
+	}
+	if st.Chunks == 0 {
+		return fmt.Errorf("index is empty: run 'pss --index' first")
+	}
+
+	rankers := []search.Ranker{&search.Lexical{DB: db.SQL()}}
+	semanticOn := false
+	if emb != nil && wantSemantic && st.Vectors > 0 {
+		rankers = append(rankers, &search.Semantic{DB: db.SQL(), Embedder: emb})
+		semanticOn = true
+	}
+
+	model, err := tui.New(db, &search.Engine{Rankers: rankers, Fusion: fusion}, semanticOn)
+	if err != nil {
+		return err
+	}
+
+	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(ctx))
+	_, err = p.Run()
+	return err
+}
+
+// runExport renders a single session file to Markdown.
+func runExport(ctx context.Context, sessionPath string) error {
+	r, err := export.Session(ctx, sessionPath, export.Options{MaxOutputLines: 20})
+	if err != nil {
+		return err
+	}
+	via := "built-in renderer"
+	if r.UsedScript != "" {
+		via = r.UsedScript
+	}
+	fmt.Printf("wrote %s (%d bytes) via %s\n", r.Path, r.Bytes, via)
+	return nil
+}
+
 func openIndex(path string, wantSemantic bool) (*index.DB, *embed.Embedder, error) {
 	if err := index.CheckFTS5(); err != nil {
 		return nil, nil, err
