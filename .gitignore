@@ -1,0 +1,16 @@
+# build artifacts
+/pss
+/bin/
+/dist/
+
+# local model + native extension (downloaded, not vendored)
+/models/
+*.gguf
+*.dylib
+*.so
+
+# test scratch
+/tmp/
+*.db
+*.db-wal
+*.db-shm
