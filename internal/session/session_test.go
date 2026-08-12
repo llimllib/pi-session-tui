@@ -94,8 +94,8 @@ func TestParse(t *testing.T) {
 	if s.CWD != "/Users/me/code/myproj" {
 		t.Errorf("CWD = %q", s.CWD)
 	}
-	if s.Project() != "myproj" {
-		t.Errorf("Project() = %q, want myproj", s.Project())
+	if s.Project() != "code/myproj" {
+		t.Errorf("Project() = %q, want code/myproj", s.Project())
 	}
 	if got, want := len(s.Messages), 3; got != want {
 		t.Errorf("messages = %d, want %d", got, want)
@@ -185,6 +185,23 @@ func TestParseHeaderOnly(t *testing.T) {
 	}
 	if s.Preview(10) != "" {
 		t.Errorf("Preview on empty session = %q", s.Preview(10))
+	}
+}
+
+func TestProject(t *testing.T) {
+	for _, tc := range []struct{ cwd, want string }{
+		// The case that motivates two segments: worktree layouts.
+		{"/Users/me/code/git-ls/main", "git-ls/main"},
+		{"/Users/me/code/pi-session-tui/main", "pi-session-tui/main"},
+		{"/Users/me/jellyfish/develop", "jellyfish/develop"},
+		{"/Users/me/code/diffnav", "code/diffnav"},
+		{"/trailing/slash/", "trailing/slash"},
+		{"/single", "single"},
+	} {
+		s := &Session{CWD: tc.cwd, Path: "/tmp/x/y.jsonl"}
+		if got := s.Project(); got != tc.want {
+			t.Errorf("Project(%q) = %q, want %q", tc.cwd, got, tc.want)
+		}
 	}
 }
 

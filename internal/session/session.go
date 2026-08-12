@@ -90,13 +90,30 @@ type Session struct {
 	SkippedLines int
 }
 
-// Project is the display name for a session: the basename of its working
-// directory. Falls back to the mangled parent directory name when cwd is
-// missing, and finally to "unknown".
+// Project is the display name for a session: the last two segments of its
+// working directory, e.g. "git-ls/main".
+//
+// The basename alone is not enough. A git worktree layout puts the branch name
+// in the leaf, so basenames collapse unrelated repositories together: across
+// 342 real project directories, 13 distinct repos were all displayed as "main"
+// and 9 names were ambiguous overall. Including the parent reduces that to 4
+// ambiguous names, worst case 3 directories.
+//
+// The remaining collisions are deep, genuinely similar paths (several
+// terraform directories named databricks/prd_ws on different branches). The
+// full CWD is shown in the preview pane, so they stay distinguishable.
+//
+// Falls back to the mangled session directory name when cwd is missing, and
+// finally to "unknown".
 func (s *Session) Project() string {
-	if s.CWD != "" {
-		if b := filepath.Base(s.CWD); b != "" && b != "." && b != string(filepath.Separator) {
-			return b
+	if cwd := strings.TrimRight(s.CWD, string(filepath.Separator)); cwd != "" {
+		base := filepath.Base(cwd)
+		if base != "" && base != "." && base != string(filepath.Separator) {
+			parent := filepath.Base(filepath.Dir(cwd))
+			if parent == "" || parent == "." || parent == string(filepath.Separator) {
+				return base
+			}
+			return parent + "/" + base
 		}
 	}
 	if d := filepath.Base(filepath.Dir(s.Path)); d != "" && d != "." {
