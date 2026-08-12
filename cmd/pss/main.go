@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -46,12 +47,15 @@ func main() {
 		wSem     = flag.Float64("w-semantic", 1, "weight for the semantic ranker")
 		wLex     = flag.Float64("w-lexical", 1, "weight for the lexical ranker")
 		doExport = flag.String("export", "", "export a session file to Markdown and exit")
+		doWatch  = flag.Bool("watch", false, "with --index, keep running and reindex as sessions change")
+		noWatch  = flag.Bool("no-watch", false, "in the TUI, do not watch for session changes")
 	)
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "pss - search pi agent sessions")
 		fmt.Fprintln(os.Stderr, "\nusage:")
 		fmt.Fprintln(os.Stderr, "  pss                                interactive search (default)")
 		fmt.Fprintln(os.Stderr, "  pss --index [--full] [--lexical]   build or update the index")
+		fmt.Fprintln(os.Stderr, "  pss --index --watch                index, then follow changes")
 		fmt.Fprintln(os.Stderr, "  pss --search QUERY [-n N] [--debug]")
 		fmt.Fprintln(os.Stderr, "  pss --export SESSION.jsonl         render one session to Markdown")
 		fmt.Fprintln(os.Stderr, "  pss --stats                        corpus statistics")
@@ -68,7 +72,7 @@ func main() {
 	case *doStats:
 		err = runStats(*dir, *limitN, *verbose)
 	case *doIndex:
-		err = runIndex(ctx, *dir, *dbPath, *full, *lexOnly)
+		err = runIndex(ctx, *dir, *dbPath, *full, *lexOnly, *doWatch)
 	case *query != "":
 		fusion := search.DefaultFusion()
 		fusion.K = *rrfK
@@ -95,7 +99,7 @@ func main() {
 		if *semOnly {
 			fusion.Weights["lexical"] = 0
 		}
-		err = runTUI(ctx, *dbPath, fusion)
+		err = runTUI(ctx, *dir, *dbPath, fusion, !*noWatch)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -109,7 +113,7 @@ func main() {
 // the index still opens and lexical search still works. A keyword search is
 // useful, and reporting what to install beats refusing to run.
 // runTUI starts the interactive interface.
-func runTUI(ctx context.Context, dbPath string, fusion search.FusionConfig) error {
+func runTUI(ctx context.Context, dir, dbPath string, fusion search.FusionConfig, watch bool) error {
 	wantSemantic := fusion.Weights["semantic"] != 0
 	db, emb, err := openIndex(dbPath, wantSemantic)
 	if err != nil {
@@ -138,6 +142,28 @@ func runTUI(ctx context.Context, dbPath string, fusion search.FusionConfig) erro
 	}
 
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(ctx))
+
+	// Watch in the background and tell the UI when the index changes, so a
+	// session finished in another terminal becomes searchable without a restart.
+	if watch {
+		opts := index.BuildOptions{Dir: dir}
+		if emb != nil {
+			opts.Embedder = emb
+		}
+		if w, werr := index.NewWatcher(db, opts); werr == nil {
+			defer w.Close()
+			wctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go w.Run(wctx, func(ev index.WatchEvent) {
+				p.Send(tui.IndexUpdatedMsg{
+					Files:  len(ev.Files),
+					Chunks: ev.Chunks,
+					Err:    ev.Err,
+				})
+			})
+		}
+	}
+
 	_, err = p.Run()
 	return err
 }
@@ -191,7 +217,7 @@ func openIndex(path string, wantSemantic bool) (*index.DB, *embed.Embedder, erro
 	return db, emb, nil
 }
 
-func runIndex(ctx context.Context, dir, dbPath string, full, lexOnly bool) error {
+func runIndex(ctx context.Context, dir, dbPath string, full, lexOnly, watch bool) error {
 	db, emb, err := openIndex(dbPath, !lexOnly)
 	if err != nil {
 		return err
@@ -251,7 +277,30 @@ func runIndex(ctx context.Context, dir, dbPath string, full, lexOnly bool) error
 	if p.Failed > 0 {
 		fmt.Printf("  %d file(s) failed to parse\n", p.Failed)
 	}
-	return nil
+
+	if !watch {
+		return nil
+	}
+
+	w, err := index.NewWatcher(db, opts)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	fmt.Printf("\nwatching %s for changes (ctrl-c to stop)\n", dir)
+	return w.Run(ctx, func(ev index.WatchEvent) {
+		if ev.Err != nil {
+			fmt.Fprintf(os.Stderr, "  watch error: %v\n", ev.Err)
+			return
+		}
+		names := make([]string, 0, len(ev.Files))
+		for _, f := range ev.Files {
+			names = append(names, filepath.Base(f))
+		}
+		fmt.Printf("  reindexed %d file(s), +%d chunks in %v: %s\n",
+			len(ev.Files), ev.Chunks, ev.Elapsed.Round(time.Millisecond),
+			strings.Join(names, ", "))
+	})
 }
 
 // sessionHit aggregates chunk hits up to the session that contains them.

@@ -244,6 +244,9 @@ func (m Model) footerView() string {
 	default:
 		left = fmt.Sprintf("%d sessions · %d chunks", m.stats.Sessions, m.stats.Chunks)
 	}
+	if m.indexUpdates > 0 {
+		left += fmt.Sprintf("  ·  +%d updated", m.indexUpdates)
+	}
 
 	hint := "↑↓ move · enter export · tab preview · ? help"
 	if m.mode == modeSearch {

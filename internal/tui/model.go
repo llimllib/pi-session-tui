@@ -69,6 +69,10 @@ type Model struct {
 
 	semanticOn bool
 	stats      index.Stats
+
+	// indexUpdates counts files reindexed by the watcher this session, shown as
+	// a hint that the corpus is live.
+	indexUpdates int
 }
 
 // New builds the initial model.
@@ -127,6 +131,14 @@ type exportDoneMsg struct {
 }
 
 type clearStatusMsg struct{ seq int }
+
+// IndexUpdatedMsg reports that the background watcher reindexed files. Exported
+// because the watcher lives outside this package and sends it via Program.Send.
+type IndexUpdatedMsg struct {
+	Files  int
+	Chunks int
+	Err    error
+}
 
 // --- commands ---
 

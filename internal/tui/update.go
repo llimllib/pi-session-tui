@@ -65,6 +65,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.queryID++
 		return m, clearStatusAfter(m.queryID, 6*time.Second)
 
+	case IndexUpdatedMsg:
+		if msg.Err != nil {
+			return m, nil // transient watch errors are not worth interrupting for
+		}
+		// Refresh the counts shown in the footer and empty state.
+		if st, err := m.idx.Stats(); err == nil {
+			m.stats = st
+		}
+		m.indexUpdates += msg.Files
+		// Re-run the current query so new sessions appear without retyping.
+		if m.input.Value() != "" && !m.searching {
+			m.queryID++
+			m.searching = true
+			return m, m.runSearch(m.queryID, m.query())
+		}
+		return m, nil
+
 	case clearStatusMsg:
 		if msg.seq == m.queryID {
 			m.status = ""
