@@ -129,7 +129,12 @@ func runIndex(ctx context.Context, dir, dbPath string, full, lexOnly bool) error
 
 	fmt.Printf("index: %s\n", db.Path())
 	if emb != nil {
-		fmt.Printf("model: %s (%d dims)\n", emb.Name(), emb.Dim())
+		fmt.Printf("model: %s (%d dims) via lembed %s\n", emb.Name(), emb.Dim(), emb.Version())
+		if !emb.IsPatchedFork() {
+			fmt.Fprintln(os.Stderr,
+				"warning: this lembed build crashes the process on over-length or\n"+
+					"         malformed input. Run 'make setup' to install the patched fork.")
+		}
 	} else {
 		fmt.Println("model: none (lexical index only)")
 	}
@@ -142,11 +147,16 @@ func runIndex(ctx context.Context, dir, dbPath string, full, lexOnly bool) error
 	start := time.Now()
 	last := time.Now()
 	opts.OnProgress = func(p index.Progress) {
-		// Throttle so progress output does not dominate the work.
+		// Throttle so progress output does not dominate the work. Only redraw in
+		// place on a terminal; piping to a file or another process otherwise
+		// accumulates thousands of partial lines.
 		if !p.Finished && time.Since(last) < 100*time.Millisecond {
 			return
 		}
 		last = time.Now()
+		if !isTTY(os.Stdout) {
+			return
+		}
 		fmt.Printf("\r  %d/%d files  %d indexed  %d skipped  %d failed  %d chunks    ",
 			p.Done, p.Total, p.Indexed, p.Skipped, p.Failed, p.Chunks)
 	}
@@ -425,6 +435,16 @@ func runStats(dir string, limit int, verbose bool) error {
 }
 
 func collapse(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// isTTY reports whether f is a terminal, so progress can use carriage returns
+// there and stay quiet when redirected.
+func isTTY(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
 
 func truncate(s string, n int) string {
 	r := []rune(s)

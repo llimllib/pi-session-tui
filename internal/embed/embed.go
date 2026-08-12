@@ -16,12 +16,17 @@
 //     0.999854, so an index built with either is valid for the other. The CLI
 //     remains a viable fallback if this extension ever stops loading.
 //
-// Known limitations, both accepted deliberately:
+// This expects the landrix fork of sqlite-lembed, built from source (see
+// 'make setup'). The upstream v0.0.1-alpha.8 prebuilt binary has two crash bugs
+// that kill the host process rather than returning errors:
 //
-//   - sqlite-lembed is v0.0.1-alpha.8, last released Aug 2024. It works and will
-//     not change under us, but expect no fixes.
-//   - The prebuilt dylib has no Metal support, so embedding runs on CPU at
-//     ~1.7ms per chunk. For a corpus of ~40k chunks that is about a minute, once.
+//   - Input over 512 tokens overflows a fixed-size batch (SIGSEGV). The fork
+//     bound-checks and returns "Input too large: N tokens exceeds model context
+//     size of 512" instead.
+//   - Invalid UTF-8 raised an uncaught C++ std::invalid_argument (SIGABRT). The
+//     fork's newer llama.cpp handles malformed input without throwing.
+//
+// The fork also enables Metal, which upstream's prebuilt binary lacked.
 package embed
 
 import (
@@ -45,6 +50,14 @@ const ModelName = "all-MiniLM-L6-v2.Q8_0"
 
 // Dim is the embedding dimensionality of all-MiniLM-L6-v2.
 const Dim = 384
+
+// MinLembedVersion is the version prefix expected from the landrix fork.
+//
+// Upstream v0.0.1-alpha.8 reports "v0.0.1-alpha.8" and crashes the process on
+// over-length or malformed input. The fork reports "v0.0.1-alpha.8-landrix.N".
+// Checking at startup turns "why did my index build die with no error" into a
+// clear message.
+const forkVersionMarker = "landrix"
 
 // registryName is how the model is referred to inside SQL: lembed('minilm', ...).
 const registryName = "minilm"
@@ -106,6 +119,7 @@ type Embedder struct {
 	db         *sql.DB
 	modelPath  string
 	registered bool
+	version    string
 }
 
 // New prepares an Embedder against an already-open database.
@@ -129,6 +143,7 @@ func (e *Embedder) register(ctx context.Context) error {
 	if err := e.db.QueryRowContext(ctx, `SELECT lembed_version()`).Scan(&version); err != nil {
 		return fmt.Errorf("%w: lembed extension did not load: %v", ErrUnavailable, err)
 	}
+	e.version = version
 	_, err := e.db.ExecContext(ctx,
 		`INSERT INTO temp.lembed_models(name, model)
 		 SELECT ?, lembed_model_from_file(?)`, registryName, e.modelPath)
@@ -143,6 +158,15 @@ func (e *Embedder) register(ctx context.Context) error {
 	return nil
 }
 
+// Version reports the loaded extension version.
+func (e *Embedder) Version() string { return e.version }
+
+// IsPatchedFork reports whether the loaded extension is the landrix fork, which
+// returns errors where upstream crashed the process.
+func (e *Embedder) IsPatchedFork() bool {
+	return strings.Contains(e.version, forkVersionMarker)
+}
+
 // Name identifies the model for index metadata.
 func (e *Embedder) Name() string { return ModelName }
 
@@ -151,14 +175,10 @@ func (e *Embedder) Dim() int { return Dim }
 
 // sanitize makes text safe to hand to sqlite-lembed.
 //
-// The extension is an alpha wrapper around llama.cpp and crashes the process on
-// malformed input rather than returning an error, so there is no way to recover
-// after the fact. Invalid UTF-8 raises an uncaught C++ std::invalid_argument;
-// strings.ToValidUTF8 replaces bad sequences instead.
-//
-// This is belt-and-braces: Chunk already splits only on rune boundaries. It
-// stays because the cost is negligible and the failure mode is a hard crash
-// that loses an entire index build.
+// The landrix fork tolerates malformed UTF-8, but this stays as defense in
+// depth: upstream's build aborted the process on it, a crash inside cgo cannot
+// be recovered, and the cost is one validity check. Chunk already splits only on
+// rune boundaries, so this should never fire.
 func sanitize(s string) string {
 	if utf8.ValidString(s) {
 		return s
@@ -174,13 +194,14 @@ type querier interface {
 // CountTokensOn reports how many tokens text becomes under the model's
 // tokenizer, using the given querier.
 //
-// This exists because sqlite-lembed v0.0.1-alpha.8 segfaults on input exceeding
-// the model's 512-token context rather than returning an error. Measured
-// exactly: 512 tokens embeds fine, 522 crashes the process. Counting first is
-// the only safe way to feed it arbitrary text.
+// Counting before embedding keeps over-length input out of the model. The
+// landrix fork returns a clean SQL error for such input, so this is no longer
+// load-bearing for crash safety -- but it is still what lets indexing split a
+// long chunk and keep both halves, rather than failing the row and losing the
+// text entirely.
 //
-// lembed_tokenize_json returns a JSON array of token ids and, unlike lembed
-// itself, handles over-length input without crashing.
+// lembed_tokenize_json returns a JSON array of token ids. It was safe on
+// over-length input even in upstream's crashing build.
 //
 // The querier matters. Running this on the pooled *sql.DB while a write
 // transaction is open on the same database deadlocks: the new connection waits
