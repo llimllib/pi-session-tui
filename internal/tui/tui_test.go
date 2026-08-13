@@ -47,6 +47,59 @@ func sampleResults(n int) []search.SessionResult {
 	return out
 }
 
+// View must emit exactly the terminal height.
+//
+// Regression: the result list budgeted its space in results while each result
+// renders two lines, so with any results on screen View emitted 34 lines into a
+// 24-line terminal. Bubble Tea does not clip, so the terminal scrolled and the
+// header and search input were pushed off the top -- the UI still worked but
+// looked like it had lost its input box.
+func TestViewIsExactlyTerminalHeight(t *testing.T) {
+	for _, size := range [][2]int{
+		{100, 24}, {100, 30}, {80, 24}, {120, 40}, {60, 20},
+		{40, 12}, {30, 10}, {20, 8}, {100, 6}, {100, 3},
+	} {
+		for _, nres := range []int{0, 1, 3, 50, 200} {
+			for _, preview := range []bool{true, false} {
+				for _, help := range []bool{true, false} {
+					m := newTestModel(sampleResults(nres))
+					m.width, m.height = size[0], size[1]
+					m.showPreview = preview
+					m.showHelp = help
+					m.input.SetValue("github")
+					m.lastQuery = "github"
+					if nres > 0 {
+						m.preview = []search.ContextMessage{
+							{Role: "user", Text: "a question about deploys"},
+							{Role: "assistant", Text: "an answer", IsMatch: true},
+							{Role: "user", Text: "a follow-up"},
+						}
+					}
+					got := len(strings.Split(m.View(), "\n"))
+					if got != size[1] {
+						t.Errorf("%dx%d res=%d preview=%v help=%v: View emitted %d lines, want %d",
+							size[0], size[1], nres, preview, help, got, size[1])
+					}
+				}
+			}
+		}
+	}
+}
+
+// The same must hold while a background index build is running.
+func TestViewHeightWhileIndexing(t *testing.T) {
+	for _, h := range []int{24, 30, 10} {
+		m := newTestModel(nil)
+		m.width, m.height = 100, h
+		m.indexing = true
+		m.indexReason = "Index format changed, so it is being rebuilt."
+		m.indexProg = index.Progress{Done: 300, Total: 954}
+		if got := len(strings.Split(m.View(), "\n")); got != h {
+			t.Errorf("height %d while indexing: got %d lines", h, got)
+		}
+	}
+}
+
 // View must never panic and must respect the terminal width, at any size. A
 // panic here would take down the whole UI.
 func TestViewDoesNotPanicAtAnySize(t *testing.T) {

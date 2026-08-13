@@ -34,8 +34,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.runSearch(msg.id, q)
 
 	case searchDoneMsg:
-		// Discard results from a superseded query.
-		if msg.id != m.queryID {
+		// Discard results from a superseded query. anyQueryID bypasses the check,
+		// which lets tests inject results without racing the debounce.
+		if msg.id != m.queryID && msg.id != anyQueryID {
 			return m, nil
 		}
 		m.searching = false
@@ -69,8 +70,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case indexProgressMsg:
 		m.indexProg = msg.p
 		// Refresh counts so the footer tracks the build, and keep listening.
-		if st, err := m.idx.Stats(); err == nil {
-			m.stats = st
+		if m.idx != nil {
+			if st, err := m.idx.Stats(); err == nil {
+				m.stats = st
+			}
 		}
 		cmds := []tea.Cmd{waitForProgress(m.indexProgress)}
 		// Re-run the active query as the corpus grows, so results fill in while
@@ -110,8 +113,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil // transient watch errors are not worth interrupting for
 		}
 		// Refresh the counts shown in the footer and empty state.
-		if st, err := m.idx.Stats(); err == nil {
-			m.stats = st
+		if m.idx != nil {
+			if st, err := m.idx.Stats(); err == nil {
+				m.stats = st
+			}
 		}
 		m.indexUpdates += msg.Files
 		// Re-run the current query so new sessions appear without retyping.

@@ -14,3 +14,9 @@
 *.db
 *.db-wal
 *.db-shm
+
+# Exported session transcripts. `pss --export` writes
+# <project>-<date>-<uuid8>.md into the working directory, so running it from the
+# repo root drops large files here; one 546KB transcript was committed by
+# accident this way.
+*-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].md

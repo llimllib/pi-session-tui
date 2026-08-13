@@ -1,0 +1,5 @@
+# Development-only. Not needed to build or run pss, and not part of `make test`.
+#
+# pyte is a terminal emulator used by scripts/screenshot.py to show what the real
+# binary displays. Automated TUI tests use teatest + vt10x (pure Go) instead.
+pyte>=0.8.2

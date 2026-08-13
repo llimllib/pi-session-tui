@@ -38,6 +38,9 @@ func (r SessionResult) Date() string {
 // session that discusses the topic once, well, should outrank one that mentions
 // it three times in passing. Chunk count is reported separately and breaks ties.
 func (e *Engine) SearchSessions(ctx context.Context, db *sql.DB, q Query, limit int) ([]SessionResult, error) {
+	if db == nil {
+		return nil, nil
+	}
 	hits, err := e.Search(ctx, q)
 	if err != nil {
 		return nil, err

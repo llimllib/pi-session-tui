@@ -9,46 +9,101 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Layout constants. The result list gets whatever vertical space is left after
-// the fixed chrome and the preview pane.
+// Layout accounting.
+//
+// View must emit exactly m.height lines. Emitting more makes the terminal
+// scroll, which pushes the header and the input box off the top of the screen --
+// the UI still works but appears to have lost its search box.
+//
+// Each result occupies resultLines lines (metadata, then the matching excerpt),
+// so the number of results that fit is the available line budget divided by
+// resultLines. Conflating the two is what caused that overflow.
 const (
-	headerRows = 3 // title, input, blank
-	footerRows = 2 // status, help
-	minRows    = 3
+	headerLines = 3 // title, input, blank
+	footerLines = 1 // status line
+	resultLines = 2 // per result: metadata + excerpt
+	minResults  = 1
 )
 
-func (m Model) visibleRows() int {
-	rows := m.height - headerRows - footerRows
+// bodyLines is the vertical budget for the result list, after fixed chrome and
+// the preview pane.
+func (m Model) bodyLines() int {
+	n := m.height - headerLines - footerLines
 	if m.showPreview {
-		rows -= m.previewHeight() + 1
+		n -= m.previewHeight()
 	}
-	return maxInt(minRows, rows)
+	if n < resultLines {
+		return resultLines
+	}
+	return n
 }
 
+// visibleRows is how many results fit on screen.
+func (m Model) visibleRows() int {
+	return maxInt(minResults, m.bodyLines()/resultLines)
+}
+
+// previewHeight includes the divider line.
 func (m Model) previewHeight() int {
-	h := m.height / 3
-	return clamp(h, 4, 12)
+	// Never take so much that no result is visible.
+	budget := m.height - headerLines - footerLines - resultLines
+	h := clamp(m.height/3, 5, 13)
+	if h > budget {
+		h = budget
+	}
+	if h < 0 {
+		h = 0
+	}
+	return h
 }
 
 func (m Model) View() string {
-	if m.width == 0 {
+	if m.width == 0 || m.height == 0 {
 		return "loading…"
 	}
+
+	var sections []string
 	if m.showHelp {
-		return m.helpView()
+		sections = []string{m.helpView()}
+	} else {
+		sections = []string{m.headerView(), m.resultsView()}
+		if m.showPreview {
+			sections = append(sections, m.previewView())
+		}
+		sections = append(sections, m.footerView())
 	}
 
-	var b strings.Builder
-	b.WriteString(m.headerView())
-	b.WriteString("\n")
-	b.WriteString(m.resultsView())
-	if m.showPreview {
-		b.WriteString("\n")
-		b.WriteString(m.previewView())
+	return fitHeight(strings.Join(sections, "\n"), m.height)
+}
+
+// fitHeight forces output to exactly h lines.
+//
+// Bubble Tea does not clip: any extra line makes the terminal scroll, which
+// pushes the header and the search input off the top of the screen. Rather than
+// trust every section to budget perfectly -- one off-by-one anywhere breaks the
+// whole view -- this enforces the invariant in one place.
+//
+// The footer is kept when clipping is needed, because it carries the status and
+// key hints. Excess is dropped from just above it, which is the padded region of
+// the result list or the preview.
+func fitHeight(s string, h int) string {
+	if h <= 0 {
+		return ""
 	}
-	b.WriteString("\n")
-	b.WriteString(m.footerView())
-	return b.String()
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	switch {
+	case len(lines) == h:
+		// exact
+	case len(lines) < h:
+		for len(lines) < h {
+			lines = append(lines, "")
+		}
+	default:
+		// Keep the first h-1 lines and the last line (the footer).
+		keep := append([]string{}, lines[:h-1]...)
+		lines = append(keep, lines[len(lines)-1])
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m Model) headerView() string {
@@ -91,37 +146,38 @@ func (m Model) headerView() string {
 	}
 
 	prompt := stylePrompt.Render("› ") + m.input.View()
-	return head + "\n" + truncateStyled(prompt, m.width) + "\n"
+	return head + "\n" + truncateStyled(prompt, m.width)
 }
 
 func (m Model) resultsView() string {
 	if m.err != nil {
-		return styleErr.Render(truncate("error: "+m.err.Error(), m.width)) + "\n"
+		return styleErr.Render(truncate("error: "+m.err.Error(), m.width))
 	}
 	if m.input.Value() == "" {
 		return m.emptyStateView()
 	}
 	if m.searching && len(m.results) == 0 {
-		return styleMeta.Render(truncate("  searching…", m.width)) + "\n"
+		return styleMeta.Render(truncate("  searching…", m.width))
 	}
 	if len(m.results) == 0 {
 		return styleMeta.Render(
-			truncate(fmt.Sprintf("  no results for %q", m.lastQuery), m.width)) + "\n"
+			truncate(fmt.Sprintf("  no results for %q", m.lastQuery), m.width))
 	}
 
 	rows := m.visibleRows()
 	end := minInt(m.offset+rows, len(m.results))
 
-	var b strings.Builder
+	var out []string
 	for i := m.offset; i < end; i++ {
-		b.WriteString(m.resultRow(i, i == m.cursor))
-		b.WriteString("\n")
+		out = append(out, strings.Split(m.resultRow(i, i == m.cursor), "\n")...)
 	}
-	// Pad so the layout does not jump as the result count changes.
-	for i := end - m.offset; i < rows; i++ {
-		b.WriteString("\n")
+	// Pad to the full budget in lines, so the layout does not jump as the result
+	// count changes, and trim in case a row rendered more lines than expected.
+	budget := m.bodyLines()
+	for len(out) < budget {
+		out = append(out, "")
 	}
-	return b.String()
+	return strings.Join(out[:budget], "\n")
 }
 
 // resultRow renders one result as two lines: metadata, then the matching text.
@@ -303,7 +359,7 @@ func (m Model) emptyStateView() string {
 		for len(lines) < rows {
 			lines = append(lines, "")
 		}
-		return strings.Join(lines[:rows], "\n") + "\n"
+		return strings.Join(lines[:rows], "\n")
 	}
 
 	lines := []string{
@@ -327,7 +383,7 @@ func (m Model) emptyStateView() string {
 	for len(lines) < rows {
 		lines = append(lines, "")
 	}
-	return strings.Join(lines[:rows], "\n") + "\n"
+	return strings.Join(lines[:rows], "\n")
 }
 
 func (m Model) helpView() string {

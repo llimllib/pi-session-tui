@@ -172,6 +172,10 @@ func waitForProgress(ch chan index.Progress) tea.Cmd {
 
 // --- messages ---
 
+// anyQueryID marks a searchDoneMsg as always current, bypassing the staleness
+// check. Used only by tests, which cannot reliably predict the live query id.
+const anyQueryID = -1
+
 type searchDoneMsg struct {
 	id      int
 	query   string
@@ -218,6 +222,11 @@ type IndexUpdatedMsg struct {
 // --- commands ---
 
 func (m Model) runSearch(id int, q search.Query) tea.Cmd {
+	if m.db == nil || m.engine == nil {
+		return func() tea.Msg {
+			return searchDoneMsg{id: id, query: q.Text}
+		}
+	}
 	return func() tea.Msg {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -237,6 +246,9 @@ func waitDebounce(id int, query string) tea.Cmd {
 }
 
 func (m Model) loadPreview(chunk search.ChunkID) tea.Cmd {
+	if m.db == nil {
+		return nil
+	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

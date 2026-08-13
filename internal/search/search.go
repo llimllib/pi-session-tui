@@ -141,6 +141,12 @@ type Engine struct {
 // fails is skipped rather than failing the whole search, so a broken semantic
 // backend degrades to lexical-only instead of returning nothing.
 func (e *Engine) Search(ctx context.Context, q Query) ([]Scored, error) {
+	// A nil engine or an engine with no rankers has nothing to contribute. Return
+	// empty rather than panicking: search runs from UI event handlers, where a
+	// panic takes down the whole program.
+	if e == nil || len(e.Rankers) == 0 {
+		return nil, nil
+	}
 	results := make(map[string][]ChunkID, len(e.Rankers))
 	var firstErr error
 

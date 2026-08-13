@@ -9,9 +9,9 @@ GO   := go
 
 BIN  := pss
 
-.PHONY: all build test vet fmt check clean stats
+.PHONY: all build test vet fmt check clean stats screenshot
 
-all: check build
+all: build
 
 build:
 	$(GO) build -tags '$(TAGS)' -o $(BIN) ./cmd/pss
@@ -85,3 +85,8 @@ setup-check:
 	 sys.exit(0 if 'landrix' in v else 1)" \
 	 || (echo "ERROR: $(EXT) is not the patched fork; run 'rm $(EXT) && make setup'" && exit 1)
 	@ls -lh $(DATA_DIR)/*.gguf $(DATA_DIR)/*.dylib
+
+# Prints what the real binary displays, for debugging layout.
+# Requires: pip install -r requirements-dev.txt
+screenshot: build
+	python3 scripts/screenshot.py $(ARGS)
