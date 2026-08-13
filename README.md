@@ -1,19 +1,22 @@
 # pss — pi session search
 
-Hybrid semantic + keyword search over pi agent sessions, with Markdown export.
-Everything runs locally: no API keys, no network at query time.
+A TUI for searching pi sessions
 
-## Setup
+Includes local semantic search via [sqlite-vec](https://github.com/asg017/sqlite-vec) and [sqlite-lembed](https://github.com/landrix/sqlite-lembed/), as well as FTS5 keyword search
+
+## Build
 
 ```bash
 make setup    # downloads the embedding model, builds sqlite-lembed (~30s)
 make build
-./pss         # indexes on first run, searchable while it builds
+./pss
 ```
 
-The first run builds the index in the background (~2 minutes for ~1000
-sessions) and is searchable immediately, with results filling in as it
-progresses. `./pss --index` builds it up front instead.
+## Indexing
+
+The first time you run `pss`, it builds a vector index in the background (~2 minutes for ~1000 sessions) but is searchable immediately via FTS5, with results filling in as it progresses.
+
+`./pss --index` builds the index up front instead.
 
 ## Usage
 
@@ -64,11 +67,11 @@ Reindexing is cheap because unchanged chunks are reused rather than re-embedded.
 Sessions are append-only, so a live session that grew by one exchange only needs
 the new text embedded:
 
-| Operation | Cost |
-|---|---|
-| Full build (~40k chunks) | ~2 min |
-| Nothing changed | ~40ms |
-| One large session touched | ~70ms |
+| Operation                     | Cost     |
+| ----------------------------- | -------- |
+| Full build (~40k chunks)      | ~2 min   |
+| Nothing changed               | ~40ms    |
+| One large session touched     | ~70ms    |
 | Watcher reacting to an append | ~20-70ms |
 
 Watch mode coalesces bursts: pi writes once per message, so events are batched
@@ -91,5 +94,4 @@ writer holds a transaction, so results reflect everything committed so far.
 - Export delegates to the `session-transcript` skill when installed, which
   handles tool-output clipping and size budgeting, and falls back to a built-in
   renderer otherwise.
-- See `docs/plans/` for the design and the measurements behind these choices,
-  and `lembed-bug.md` for two upstream crashes worth knowing about.
+- See `docs/plans/` for the design and the measurements behind these choices
