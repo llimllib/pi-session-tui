@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,13 @@ import (
 	"github.com/llimllib/pi-session-search/internal/session"
 	"github.com/llimllib/pi-session-search/internal/tui"
 )
+
+// Version is the release version. Overridable at build time with
+//
+//	go build -ldflags "-X main.Version=$(git describe --tags)"
+//
+// so a development build can identify itself without editing source.
+var Version = "0.1"
 
 func main() {
 	var (
@@ -49,6 +58,8 @@ func main() {
 		doExport = flag.String("export", "", "export a session file to Markdown and exit")
 		doWatch  = flag.Bool("watch", false, "with --index, keep running and reindex as sessions change")
 		noWatch  = flag.Bool("no-watch", false, "in the TUI, do not watch for session changes")
+		doInfo   = flag.Bool("info", false, "print version, file locations, and index status")
+		doVer    = flag.Bool("version", false, "print the version and exit")
 	)
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "pss - search pi agent sessions")
@@ -59,6 +70,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  pss --search QUERY [-n N] [--debug]")
 		fmt.Fprintln(os.Stderr, "  pss --export SESSION.jsonl         render one session to Markdown")
 		fmt.Fprintln(os.Stderr, "  pss --stats                        corpus statistics")
+		fmt.Fprintln(os.Stderr, "  pss --info                         paths, config, and index status")
+		fmt.Fprintln(os.Stderr, "  pss --version")
 		fmt.Fprintln(os.Stderr, "\nflags:")
 		flag.PrintDefaults()
 	}
@@ -69,6 +82,10 @@ func main() {
 
 	var err error
 	switch {
+	case *doVer:
+		fmt.Printf("pss %s\n", Version)
+	case *doInfo:
+		err = runInfo(*dir, *dbPath)
 	case *doStats:
 		err = runStats(*dir, *limitN, *verbose)
 	case *doIndex:
@@ -621,6 +638,110 @@ func runStats(dir string, limit int, verbose bool) error {
 		fmt.Printf("  %4d  %s\n", e.n, e.name)
 	}
 	return nil
+}
+
+// runInfo reports where everything lives and what state it is in.
+//
+// Read-only on purpose: it must not create the index or its directory, since
+// "tell me about my install" should never change the install. That means
+// stat-ing the database before opening it, because index.Open creates one.
+func runInfo(dir, dbPath string) error {
+	fmt.Printf("pss %s\n", Version)
+	fmt.Printf("  go            %s %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	if exe, err := os.Executable(); err == nil {
+		fmt.Printf("  binary        %s\n", exe)
+	}
+
+	fmt.Println("\npaths:")
+	fmt.Printf("  sessions      %s%s\n", dir, presence(dir))
+	fmt.Printf("  index         %s%s\n", dbPath, presence(dbPath))
+	paths := embed.DefaultPaths()
+	fmt.Printf("  extension     %s%s\n", paths.Extension, presence(paths.Extension))
+	fmt.Printf("  model         %s%s\n", paths.Model, presence(paths.Model))
+	if s := export.FindScript(); s != "" {
+		fmt.Printf("  transcript    %s\n", s)
+	} else {
+		fmt.Printf("  transcript    (not installed, using built-in renderer)\n")
+	}
+
+	fmt.Println("\nconfig:")
+	fmt.Printf("  schema        version %d\n", index.SchemaVersion)
+	fmt.Printf("  chunk size    %d chars, %d token limit\n", session.MaxChunkChars, session.MaxTokens)
+	fmt.Printf("  embed model   %s (%d dims)\n", embed.ModelName, embed.Dim)
+	if err := index.CheckFTS5(); err != nil {
+		fmt.Printf("  fts5          MISSING: %v\n", err)
+	} else {
+		fmt.Printf("  fts5          available\n")
+	}
+	if err := paths.Check(); err != nil {
+		fmt.Printf("  semantic      unavailable: %v\n", err)
+	} else {
+		fmt.Printf("  semantic      available\n")
+	}
+	for _, e := range []string{"PSS_DATA_DIR", "PSS_TRANSCRIPT_SCRIPT"} {
+		if v := os.Getenv(e); v != "" {
+			fmt.Printf("  %-13s %s (from environment)\n", strings.ToLower(e), v)
+		}
+	}
+
+	fmt.Println("\nindex:")
+	fi, err := os.Stat(dbPath)
+	if err != nil {
+		fmt.Println("  not built yet; it is created on first run")
+		return nil
+	}
+	fmt.Printf("  size          %.1f MB\n", float64(fi.Size())/1e6)
+	fmt.Printf("  modified      %s\n", fi.ModTime().Format(time.RFC3339))
+
+	// Read-only so a stale or concurrently-written index is reported rather than
+	// rebuilt underneath the user.
+	driver := index.DriverName
+	if paths.Check() == nil {
+		if err := index.RegisterSemanticDriver(paths.Extension); err == nil {
+			driver = index.SemanticDriverName
+		}
+	}
+	db, err := index.OpenReader(dbPath, driver)
+	if err != nil {
+		fmt.Printf("  unreadable:   %v\n", err)
+		return nil
+	}
+	defer db.Close()
+
+	if v, err := db.Meta(index.MetaSchemaVersion); err == nil && v != "" {
+		status := ""
+		if v != strconv.Itoa(index.SchemaVersion) {
+			status = fmt.Sprintf(" (stale, expects %d; will rebuild)", index.SchemaVersion)
+		}
+		fmt.Printf("  schema        %s%s\n", v, status)
+	}
+	if v, err := db.Meta(index.MetaEmbedModel); err == nil && v != "" {
+		dim, _ := db.Meta(index.MetaEmbedDim)
+		fmt.Printf("  built with    %s (%s dims)\n", v, dim)
+	}
+	st, err := db.Stats()
+	if err != nil {
+		fmt.Printf("  unreadable:   %v\n", err)
+		return nil
+	}
+	fmt.Printf("  sessions      %d\n", st.Sessions)
+	fmt.Printf("  chunks        %d\n", st.Chunks)
+	fmt.Printf("  projects      %d\n", st.Projects)
+	if st.Vectors < 0 {
+		fmt.Printf("  vectors       none (lexical index only)\n")
+	} else {
+		fmt.Printf("  vectors       %d\n", st.Vectors)
+	}
+	return nil
+}
+
+// presence annotates a path with whether it exists, since most install problems
+// are a missing file at a path that looks right.
+func presence(path string) string {
+	if _, err := os.Stat(path); err != nil {
+		return "  (missing)"
+	}
+	return ""
 }
 
 func collapse(s string) string { return strings.Join(strings.Fields(s), " ") }

@@ -31,6 +31,8 @@ pss --index --watch                  # index, then follow changes
 pss --index --full                   # rebuild from scratch
 pss --export session.jsonl           # render one session to Markdown
 pss --stats                          # corpus statistics
+pss --info                           # version, paths, and index status
+pss --version
 ```
 
 In the TUI: type to search, `↑`/`↓` to move, `enter` to export, `tab` for the

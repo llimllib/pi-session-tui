@@ -9,12 +9,17 @@ GO   := go
 
 BIN  := pss
 
+# Stamped into the binary so a build from a working tree can be identified.
+# Falls back to the source default when git is unavailable.
+VERSION  := $(shell git describe --tags --dirty 2>/dev/null)
+LDFLAGS  := $(if $(VERSION),-X main.Version=$(VERSION),)
+
 .PHONY: all build test vet fmt check clean stats screenshot
 
 all: build
 
 build:
-	$(GO) build -tags '$(TAGS)' -o $(BIN) ./cmd/pss
+	$(GO) build -tags '$(TAGS)' -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/pss
 
 test:
 	$(GO) test -tags '$(TAGS)' ./...
